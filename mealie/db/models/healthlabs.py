@@ -621,11 +621,12 @@ class HealthLabsNutritionProviderUsage(SqlAlchemyBase, BaseMixins):
     id: Mapped[GUID] = mapped_column(GUID, primary_key=True, default=GUID.generate)
     usage_date: Mapped[date] = mapped_column(sa.Date, nullable=False)
     request_count: Mapped[int] = mapped_column(sa.Integer, nullable=False, default=0, server_default="0")
-    reserved_microusd: Mapped[int] = mapped_column(sa.Integer, nullable=False, default=0, server_default="0")
-    spent_microusd: Mapped[int] = mapped_column(sa.Integer, nullable=False, default=0, server_default="0")
-    input_tokens: Mapped[int] = mapped_column(sa.Integer, nullable=False, default=0, server_default="0")
-    cached_input_tokens: Mapped[int] = mapped_column(sa.Integer, nullable=False, default=0, server_default="0")
-    output_tokens: Mapped[int] = mapped_column(sa.Integer, nullable=False, default=0, server_default="0")
+    # Daily sums of micro-USD and tokens can pass the 32-bit range.
+    reserved_microusd: Mapped[int] = mapped_column(sa.BigInteger, nullable=False, default=0, server_default="0")
+    spent_microusd: Mapped[int] = mapped_column(sa.BigInteger, nullable=False, default=0, server_default="0")
+    input_tokens: Mapped[int] = mapped_column(sa.BigInteger, nullable=False, default=0, server_default="0")
+    cached_input_tokens: Mapped[int] = mapped_column(sa.BigInteger, nullable=False, default=0, server_default="0")
+    output_tokens: Mapped[int] = mapped_column(sa.BigInteger, nullable=False, default=0, server_default="0")
 
 
 class HealthLabsBrandedProduct(SqlAlchemyBase, BaseMixins):

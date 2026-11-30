@@ -37,10 +37,13 @@ def _combined(first: NutritionCuratorReport, second: NutritionCuratorReport) -> 
 async def _run_work(work_id: UUID, http_client: httpx2.AsyncClient | None = None) -> NutritionCuratorReport:
     try:
         with session_context() as session:
+            # The background poller parks rows it cannot claim; scoped callers must not.
             worker = (
-                NutritionCuratorWorker(session, should_stop=STOP.is_set)
+                NutritionCuratorWorker(session, should_stop=STOP.is_set, defer_unclaimable=True)
                 if http_client is None
-                else NutritionCuratorWorker(session, should_stop=STOP.is_set, http_client=http_client)
+                else NutritionCuratorWorker(
+                    session, should_stop=STOP.is_set, http_client=http_client, defer_unclaimable=True
+                )
             )
             return await worker.run_work(work_id)
     except Exception as exc:

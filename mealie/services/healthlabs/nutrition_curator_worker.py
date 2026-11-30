@@ -37,6 +37,9 @@ from mealie.services.openai.openai import OpenAIRequestRejected
 
 PROVIDER_CALL_TIMEOUT_SECONDS = 14 * 60
 FINALIZATION_MARGIN_SECONDS = 60
+# The background curator inspects an unclaimable review row again after this interval.
+# A change to the work input puts the row back in the queue at once.
+UNCLAIMABLE_RECHECK_INTERVAL = timedelta(hours=6)
 logger = root_logger.get_logger(__name__)
 
 
@@ -73,6 +76,7 @@ class NutritionCuratorWorker:
         recipe_guard: RecipeAuthorizationGuard | None = None,
         request_limits: MetadataRequestLimits | None = None,
         sdk_max_retries: int | None = None,
+        defer_unclaimable: bool = False,
     ) -> None:
         if not (country := country.strip().upper()):
             raise ValueError("country is required")
@@ -96,6 +100,7 @@ class NutritionCuratorWorker:
         self.recipe_guard = recipe_guard
         self.request_limits = request_limits
         self.sdk_max_retries = sdk_max_retries
+        self.defer_unclaimable = defer_unclaimable
         self.settings = get_app_settings()
         self.budget = NutritionProviderBudget.from_settings(session, self.settings, now=lambda: self._current_time())
 
@@ -132,6 +137,10 @@ class NutritionCuratorWorker:
             HealthLabsNutritionCuratorDecision.work_id == HealthLabsNutritionWork.id,
             HealthLabsNutritionCuratorDecision.prompt_version == DECISION_VERSION,
         )
+        selectable = [HealthLabsNutritionWork.state == "review_required"]
+        if self.provider_resolver is None:
+            # Only the default-provider poller parks rows. A session provider has its own fingerprints.
+            selectable.append(HealthLabsNutritionWork.next_attempt_at <= now)
         query = sa.select(HealthLabsNutritionWork.id)
         if self.provider_resolver is None or self.group_ids is None:
             query = query.join(
@@ -151,21 +160,11 @@ class NutritionCuratorWorker:
             query = query.where(HealthLabsNutritionWork.id > after)
         if limit is not None:
             return list(
-                self.session.scalars(
-                    query.where(
-                        HealthLabsNutritionWork.state == "review_required",
-                        HealthLabsNutritionWork.next_attempt_at <= now,
-                    )
-                    .order_by(HealthLabsNutritionWork.id)
-                    .limit(limit)
-                )
+                self.session.scalars(query.where(*selectable).order_by(HealthLabsNutritionWork.id).limit(limit))
             )
         return list(
             self.session.scalars(
-                query.where(
-                    HealthLabsNutritionWork.state == "review_required",
-                    HealthLabsNutritionWork.next_attempt_at <= now,
-                ).order_by(
+                query.where(*selectable).order_by(
                     sa.case(
                         (due_existing_decision, 0),
                         (sa.and_(old_failed_contract, ~current_contract_attempt), 1),
@@ -223,6 +222,8 @@ class NutritionCuratorWorker:
             )
         if started is None:
             self.session.rollback()
+            if self.defer_unclaimable:
+                self._defer_unclaimable(work_id, now)
             return empty
         assert isinstance(started, StartedCuratorDecision)
         decision = self.session.get(HealthLabsNutritionCuratorDecision, started.decision_id)
@@ -369,6 +370,46 @@ class NutritionCuratorWorker:
                 usage_callback=record_usage,
                 disable_reasoning=True,
             )
+
+    def _defer_unclaimable(self, work_id: UUID, now: datetime) -> None:
+        """Keep an inspected review row out of selection until it can change.
+
+        A settled or candidate-less row stays ``review_required`` with a due
+        ``next_attempt_at``, so an unbounded poller would rebuild its candidates
+        forever. Discovery resets ``next_attempt_at`` when the work input
+        changes; an open retry or lease bounds the wait so it keeps its timing.
+        """
+        work = self.session.get(HealthLabsNutritionWork, work_id)
+        if work is None or work.state != "review_required":
+            return
+        recheck_at = now + UNCLAIMABLE_RECHECK_INTERVAL
+        open_decisions = self.session.execute(
+            sa.select(
+                HealthLabsNutritionCuratorDecision.state,
+                HealthLabsNutritionCuratorDecision.next_attempt_at,
+                HealthLabsNutritionCuratorDecision.lease_expires_at,
+            ).where(
+                HealthLabsNutritionCuratorDecision.group_id == work.group_id,
+                HealthLabsNutritionCuratorDecision.kind == work.kind,
+                HealthLabsNutritionCuratorDecision.target_id == work.target_id,
+                HealthLabsNutritionCuratorDecision.state.in_(("pending", "running")),
+            )
+        ).all()
+        for state, next_attempt_at, lease_expires_at in open_decisions:
+            wake_at = next_attempt_at if state == "pending" else lease_expires_at
+            if wake_at is not None and now < wake_at < recheck_at:
+                recheck_at = wake_at
+        self.session.execute(
+            sa.update(HealthLabsNutritionWork)
+            .where(
+                HealthLabsNutritionWork.id == work_id,
+                HealthLabsNutritionWork.state == "review_required",
+                HealthLabsNutritionWork.next_attempt_at <= now,
+            )
+            .values(next_attempt_at=recheck_at)
+            .execution_options(synchronize_session=False)
+        )
+        self.session.commit()
 
     def _fail(self, decision_id: UUID, exc: Exception, now: datetime) -> NutritionCuratorReport:
         cause = exc.__cause__ or exc

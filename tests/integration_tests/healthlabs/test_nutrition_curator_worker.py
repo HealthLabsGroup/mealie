@@ -1,3 +1,4 @@
+import asyncio
 from datetime import UTC, datetime, timedelta
 from uuid import uuid4
 
@@ -18,7 +19,7 @@ from mealie.schema.healthlabs.nutrition_curator import NutritionCuratorProviderD
 from mealie.schema.recipe import IngredientFoodSave, IngredientUnitSave, RecipeDraft
 from mealie.services.healthlabs.nutrition_curator_prompt import PROMPT_VERSION, NutritionCuratorPrompt
 from mealie.services.healthlabs.nutrition_curator_service import DECISION_VERSION, NutritionCuratorService
-from mealie.services.healthlabs.nutrition_curator_worker import NutritionCuratorWorker
+from mealie.services.healthlabs.nutrition_curator_worker import UNCLAIMABLE_RECHECK_INTERVAL, NutritionCuratorWorker
 from mealie.services.healthlabs.nutrition_fingerprint_service import NutritionFingerprintService
 from mealie.services.healthlabs.nutrition_provider_budget import NutritionProviderBudget
 from mealie.services.openai import OpenAIService
@@ -964,3 +965,121 @@ def test_session_manifest_advances_past_unclaimable_prefix(
         assert decision.state == "approved"
     unchanged = user.repos.session.get(HealthLabsNutritionCuratorDecision, started.decision_id)
     assert unchanged.state == prefix_state and unchanged.attempt_count == 1
+
+
+def _settled_food_work(user: TestUser):
+    _, _, work = _food_work(user)
+    started = NutritionCuratorService(user.repos.session, now=NOW).start(work.id)
+    assert started is not None
+    decision = user.repos.session.get(HealthLabsNutritionCuratorDecision, started.decision_id)
+    assert decision is not None
+    decision.state = "insufficient_evidence"
+    decision.lease_expires_at = None
+    user.repos.session.commit()
+    return work
+
+
+def _work_next_attempt_at(user: TestUser, work_id):
+    user.repos.session.expire_all()
+    work = user.repos.session.get(HealthLabsNutritionWork, work_id)
+    assert work is not None
+    return work.next_attempt_at
+
+
+def test_background_worker_parks_settled_review_until_recheck(
+    unique_user_fn_scoped: TestUser,
+    monkeypatch: pytest.MonkeyPatch,
+    curator_settings,
+) -> None:
+    user = unique_user_fn_scoped
+    work = _settled_food_work(user)
+    calls: list[tuple[str, str]] = []
+    _install_success(monkeypatch, calls)
+    worker = NutritionCuratorWorker(user.repos.session, now=NOW, defer_unclaimable=True)
+    assert work.id in worker.work_ids(limit=1000)
+
+    report = asyncio.run(worker.run_work(work.id))
+
+    assert report.claimed == 0
+    assert calls == []
+    assert _work_next_attempt_at(user, work.id) == NOW + UNCLAIMABLE_RECHECK_INTERVAL
+    assert work.id not in NutritionCuratorWorker(user.repos.session, now=NOW).work_ids(limit=1000)
+    recheck = NutritionCuratorWorker(user.repos.session, now=NOW + UNCLAIMABLE_RECHECK_INTERVAL)
+    assert work.id in recheck.work_ids(limit=1000)
+
+
+def test_background_worker_parks_pending_retry_only_until_it_is_due(
+    unique_user_fn_scoped: TestUser,
+    monkeypatch: pytest.MonkeyPatch,
+    curator_settings,
+) -> None:
+    user = unique_user_fn_scoped
+    _, _, work = _food_work(user)
+    # A day of its own keeps this test clear of the shared daily provider ledger.
+    now = NOW + timedelta(days=60)
+
+    async def fail(*_args, request_guard, max_completion_tokens, **_kwargs):
+        assert request_guard(1, max_completion_tokens)
+        raise Exception("provider failure")
+
+    monkeypatch.setattr(OpenAIService, "get_response", fail)
+    first = asyncio.run(NutritionCuratorWorker(user.repos.session, now=now, defer_unclaimable=True).run_work(work.id))
+    assert (first.claimed, first.failed) == (1, 0)
+
+    early = NutritionCuratorWorker(user.repos.session, now=now + timedelta(minutes=1), defer_unclaimable=True)
+    assert asyncio.run(early.run_work(work.id)).claimed == 0
+    assert _work_next_attempt_at(user, work.id) == now + timedelta(minutes=5)
+
+    calls: list[tuple[str, str]] = []
+    _install_success(monkeypatch, calls)
+    retry = NutritionCuratorWorker(user.repos.session, now=now + timedelta(minutes=5), defer_unclaimable=True)
+    assert work.id in retry.work_ids(limit=1000)
+    report = asyncio.run(retry.run_work(work.id))
+    assert (report.claimed, report.approved, len(calls)) == (1, 1, 1)
+
+
+def test_worker_without_deferral_leaves_settled_review_due(
+    unique_user_fn_scoped: TestUser,
+    curator_settings,
+) -> None:
+    user = unique_user_fn_scoped
+    work = _settled_food_work(user)
+    worker = NutritionCuratorWorker(user.repos.session, now=NOW)
+
+    assert asyncio.run(worker.run_work(work.id)).claimed == 0
+
+    assert _work_next_attempt_at(user, work.id) == NOW
+    assert work.id in NutritionCuratorWorker(user.repos.session, now=NOW).work_ids(limit=1000)
+
+
+def test_session_provider_still_selects_and_claims_rows_parked_for_default_provider(
+    unique_user_fn_scoped: TestUser,
+    monkeypatch: pytest.MonkeyPatch,
+    curator_settings,
+) -> None:
+    from mealie.services.healthlabs.nutrition_provider_resolution import SessionProviderResolver
+
+    user = unique_user_fn_scoped
+    work = _settled_food_work(user)
+    # A day of its own keeps this test clear of the shared daily provider ledger.
+    now = NOW + timedelta(days=90)
+    background = NutritionCuratorWorker(user.repos.session, now=now, defer_unclaimable=True)
+    assert asyncio.run(background.run_work(work.id)).claimed == 0
+    assert _work_next_attempt_at(user, work.id) == now + UNCLAIMABLE_RECHECK_INTERVAL
+
+    resolver = SessionProviderResolver(
+        identity_ids={user.group_id: uuid4()},
+        name="session-provider",
+        base_url="https://session.example/v1",
+        model="session-model",
+        credential=lambda: "fake-session-secret",
+    )
+    calls: list[tuple[str, str]] = []
+    _install_success(monkeypatch, calls)
+    session_worker = NutritionCuratorWorker(
+        user.repos.session, now=now, provider_resolver=resolver, group_ids={user.group_id}
+    )
+
+    assert work.id in session_worker.work_ids()
+    report = session_worker.run_once()
+    assert (report.claimed, report.approved, len(calls)) == (1, 1, 1)

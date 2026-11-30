@@ -73,8 +73,8 @@ def test_signal_during_work_allows_current_decision_to_finish(monkeypatch, caplo
         yield object()
 
     class Worker:
-        def __init__(self, session, *, should_stop, http_client=None):
-            del session, should_stop, http_client
+        def __init__(self, session, *, should_stop, http_client=None, defer_unclaimable=False):
+            del session, should_stop, http_client, defer_unclaimable
 
         def work_ids(self, **kwargs):
             return [uuid4()]
@@ -112,10 +112,11 @@ def test_drain_uses_distinct_sessions_and_increases_concurrency(monkeypatch) -> 
         yield session
 
     class Worker:
-        def __init__(self, session, *, should_stop, http_client):
+        def __init__(self, session, *, should_stop, http_client, defer_unclaimable):
             self.session = session
             assert should_stop == stop.is_set
             assert http_client is shared_client
+            assert defer_unclaimable is True
 
         async def run_work(self, _work_id):
             nonlocal active, peak
@@ -154,9 +155,10 @@ def test_drain_holds_concurrency_after_first_throttle(monkeypatch) -> None:
         yield object()
 
     class Worker:
-        def __init__(self, session, *, should_stop):
+        def __init__(self, session, *, should_stop, defer_unclaimable):
             del session
             assert should_stop == stop.is_set
+            assert defer_unclaimable is True
 
         async def run_work(self, work_id):
             nonlocal active, peak
@@ -193,9 +195,10 @@ def test_drain_returns_to_last_stable_concurrency_after_transport_saturation(mon
         yield object()
 
     class Worker:
-        def __init__(self, session, *, should_stop):
+        def __init__(self, session, *, should_stop, defer_unclaimable):
             del session
             assert should_stop == stop.is_set
+            assert defer_unclaimable is True
 
         async def run_work(self, _work_id):
             nonlocal calls

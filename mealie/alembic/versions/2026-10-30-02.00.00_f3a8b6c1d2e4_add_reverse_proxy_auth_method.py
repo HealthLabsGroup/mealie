@@ -10,7 +10,7 @@ from alembic import op
 
 # revision identifiers, used by Alembic.
 revision = "f3a8b6c1d2e4"
-down_revision = "a61f09c73d22"
+down_revision = "c7d2a91e5b64"
 branch_labels: str | tuple[str, ...] | None = None
 depends_on: str | tuple[str, ...] | None = None
 

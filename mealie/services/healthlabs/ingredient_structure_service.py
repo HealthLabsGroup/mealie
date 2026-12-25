@@ -29,9 +29,13 @@ MIN_CONFIDENCE = 0.8
 # The parser is often sure about text that is no food at all ("Serve with rice" scores 1.0),
 # so a food that nobody has listed yet needs more evidence than one that is already known.
 MIN_NEW_FOOD_CONFIDENCE = 0.95
-NEW_FOOD_NAME = re.compile(r"[^\W\d_]+(?:[ '’-][^\W\d_]+){0,4}")
+# The parser reads English only: in other languages it takes headings for foods.
+NEW_FOOD_NAME = re.compile(r"[a-zà-öø-ÿ]+(?:[ '’-][a-zà-öø-ÿ]+){0,4}")
 # "1 cup stock or 2 cups broth": the parsers put the other food into the note
 OTHER_FOOD_NOTE = re.compile(r"(?:or|and)\b", re.IGNORECASE)
+# A line that offers a choice or adds something names more than one food. Linking the first one
+# would hide the allergens of the other, so the line stays text.
+SECOND_FOOD = re.compile(r"\b(?:or|with|или|либо|або|чи)\b", re.IGNORECASE)
 
 
 class _ExactDataMatcher:
@@ -147,6 +151,8 @@ class IngredientStructureService:
         original_text = (ingredient.original_text or "").strip()
         source = original_text or (ingredient.note or "").strip()
         if not source:
+            return False
+        if SECOND_FOOD.search(source) and self.matcher.find_food_match(source) is None:
             return False
 
         try:

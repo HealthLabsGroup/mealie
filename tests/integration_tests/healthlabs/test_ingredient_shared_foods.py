@@ -213,6 +213,33 @@ def test_nut_16_8_offered_alternative_keeps_the_line_as_text(unique_user_fn_scop
     assert _food_names(user) == ["oat milk"]
 
 
+@pytest.mark.parametrize(
+    "text",
+    [
+        "300 g prawns or mussels",
+        "300 ml cashew milk (or use oat milk)",
+        "1 egg, beaten with 2 tsp milk",
+        "2 tbsp olive oil and butter",
+        "2 порции:",
+        "7 НЕДЕЛЯ",
+    ],
+)
+def test_nut_16_8_line_with_a_second_food_or_a_heading_stays_text(unique_user_fn_scoped: TestUser, text: str) -> None:
+    user = unique_user_fn_scoped
+    _unit(user, "gram", abbreviation="g")
+    _unit(user, "milliliter", abbreviation="ml")
+    _unit(user, "tablespoon", abbreviation="tbsp")
+    known = ["butter", "cashew milk", "egg", "milk", "mussels", "olive oil", "prawns"]
+    for name in known:
+        _food(user, name)
+    row = _line(user, text)
+
+    _run(user)
+
+    assert row.food_id is None
+    assert _food_names(user) == known
+
+
 def test_nut_16_8_ambiguous_alias_is_not_guessed(unique_user_fn_scoped: TestUser) -> None:
     user = unique_user_fn_scoped
     names = ["red pepper", "white pepper"]

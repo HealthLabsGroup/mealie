@@ -1,8 +1,8 @@
 """add HealthLabs food allergens and diets
 
 Revision ID: c7d2a91e5b64
-Revises: b432e4ee31c5
-Create Date: 2026-12-25 12:00:00.000000
+Revises: a61f09c73d22
+Create Date: 2026-10-30 01:30:00.000000
 """
 
 import sqlalchemy as sa
@@ -12,7 +12,7 @@ from mealie.db.migration_types import GUID
 
 
 revision = "c7d2a91e5b64"
-down_revision: str | None = "b432e4ee31c5"
+down_revision: str | None = "a61f09c73d22"
 branch_labels: str | tuple[str, ...] | None = None
 depends_on: str | tuple[str, ...] | None = None
 

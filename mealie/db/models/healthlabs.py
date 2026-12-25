@@ -240,6 +240,25 @@ class HealthLabsFoodMatch(SqlAlchemyBase, BaseMixins):
     reviewed_at: Mapped[datetime | None] = mapped_column(NaiveDateTime, nullable=True)
 
 
+class HealthLabsFoodDietary(SqlAlchemyBase, BaseMixins):
+    """Allergens and diets of a food. A food without a row was never checked."""
+
+    __tablename__ = "healthlabs_food_dietary"
+
+    id: Mapped[GUID] = mapped_column(GUID, primary_key=True, default=GUID.generate)
+    ingredient_food_id: Mapped[GUID] = mapped_column(
+        GUID,
+        ForeignKey("ingredient_foods.id", ondelete="CASCADE"),
+        nullable=False,
+        unique=True,
+        index=True,
+    )
+    allergens: Mapped[dict[str, str]] = mapped_column(sa.JSON, nullable=False)
+    diets: Mapped[dict[str, str]] = mapped_column(sa.JSON, nullable=False)
+    source: Mapped[str] = mapped_column(String(64), nullable=False)
+    checked_at: Mapped[datetime] = mapped_column(NaiveDateTime, nullable=False)
+
+
 class HealthLabsFoodMatchSuppression(SqlAlchemyBase, BaseMixins):
     __tablename__ = "healthlabs_food_match_suppressions"
 

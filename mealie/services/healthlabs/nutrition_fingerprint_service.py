@@ -19,6 +19,9 @@ from mealie.db.models.healthlabs import (
 from mealie.db.models.recipe import IngredientFoodModel, IngredientUnitModel, RecipeIngredientModel, RecipeModel
 from mealie.db.models.recipe.ingredient import IngredientFoodAliasModel, IngredientUnitAliasModel
 
+# Raise when the reading of ingredient lines changes, so that parked lines are read again.
+INGREDIENT_PARSER_VERSION = 2
+
 _CATALOGUE_CACHE: dict[tuple[int, UUID], tuple[str, str]] = {}
 _CATALOGUE_CACHE_LOCK = Lock()
 
@@ -132,6 +135,7 @@ class NutritionFingerprintService:
             self.catalogue(group_id),
             self.provider_enabled,
             self.provider(group_id),
+            INGREDIENT_PARSER_VERSION,
         )
 
     def provider(self, group_id: UUID) -> str:

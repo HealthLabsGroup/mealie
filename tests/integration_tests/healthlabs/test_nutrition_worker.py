@@ -1522,7 +1522,7 @@ def test_provider_allowance_defers_without_attempt_and_resets_next_utc_day(
     ]
 
 
-def test_provider_failures_retry_after_five_and_thirty_minutes_then_stop(
+def test_nut_16_8_provider_failures_retry_twice_then_leave_the_line_for_review(
     unique_user_fn_scoped: TestUser,
     monkeypatch,
 ) -> None:
@@ -1590,7 +1590,8 @@ def test_provider_failures_retry_after_five_and_thirty_minutes_then_stop(
     )
 
     work = fail_at(retry_now + timedelta(minutes=35))
-    assert (work.state, work.attempt_count, work.last_error) == ("failed", 3, "ValueError")
+    assert (work.state, work.attempt_count, work.last_error) == ("review_required", 3, "ValueError")
+    assert work.result == {"reason": "attempts_exhausted"}
     assert "raw provider response" not in json.dumps(work.result)
 
 

@@ -21,6 +21,7 @@ from mealie.db.models.healthlabs import (
 from mealie.db.models.recipe import IngredientFoodModel, IngredientUnitModel
 from mealie.db.models.recipe.ingredient import IngredientFoodAliasModel
 from mealie.db.models.users import User
+from mealie.schema.healthlabs.dietary import HealthLabsFoodDietaryOut
 from mealie.schema.healthlabs.identity import HealthLabsCapability
 from mealie.schema.healthlabs.nutrition import (
     HealthLabsFoodMatchOut,
@@ -42,6 +43,7 @@ from mealie.schema.healthlabs.nutrition_curator import public_curator_note
 from mealie.schema.recipe import Recipe
 from mealie.schema.user import PrivateUser
 from mealie.services.healthlabs.access_policy import BreakGlassContext, RecipeAccessDenied, RecipeAccessPolicy
+from mealie.services.healthlabs.food_dietary_service import FoodDietaryService
 from mealie.services.healthlabs.nutrition_fingerprint_service import NutritionFingerprintService
 
 CORE_NUTRIENTS = ("kcal", "protein_g", "fibre_g", "carbs_g", "fat_g", "water_ml")
@@ -113,7 +115,8 @@ class NutritionService:
             )
         foods = self.session.scalars(query.order_by(IngredientFoodModel.name, IngredientFoodModel.id)).all()
         self._preload_review_attribution(foods, user.group_id)
-        items = [self._food_out(food, country) for food in foods]
+        dietary = FoodDietaryService(self.session).get_many(food.id for food in foods)
+        items = [self._food_out(food, country, dietary) for food in foods]
         if status is not None:
             items = [item for item in items if item.status == status]
         return HealthLabsFoodNutritionPage(items=items, total=len(items))
@@ -462,8 +465,15 @@ class NutritionService:
                 )
         return None
 
-    def _food_out(self, food: IngredientFoodModel, country: str) -> HealthLabsFoodNutritionOut:
+    def _food_out(
+        self,
+        food: IngredientFoodModel,
+        country: str,
+        dietary: dict[UUID, HealthLabsFoodDietaryOut] | None = None,
+    ) -> HealthLabsFoodNutritionOut:
         nutrition = self.match_food(food.id, country.upper())
+        if dietary is None:
+            dietary = FoodDietaryService(self.session).get_many([food.id])
         return HealthLabsFoodNutritionOut(
             id=food.id,
             name=food.name,
@@ -471,6 +481,7 @@ class NutritionService:
             description=food.description,
             status=nutrition.status if nutrition is not None else HealthLabsNutritionStatus.UNKNOWN,
             nutrition=nutrition,
+            dietary=dietary.get(food.id),
         )
 
     def _get_food_for_user(self, food_id: UUID, *, for_update: bool = False) -> IngredientFoodModel:

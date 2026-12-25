@@ -7,6 +7,7 @@ from pydantic import UUID4, Field, StringConstraints
 
 from mealie.db.models.users import UserType
 from mealie.schema._mealie import MealieModel
+from mealie.schema.healthlabs.dietary import HealthLabsFoodDietaryOut
 
 
 class HealthLabsNutritionStatus(StrEnum):
@@ -146,6 +147,7 @@ class HealthLabsFoodNutritionOut(MealieModel):
     description: str | None = None
     status: HealthLabsNutritionStatus
     nutrition: HealthLabsFoodMatchOut | None = None
+    dietary: HealthLabsFoodDietaryOut | None = None
 
 
 class HealthLabsFoodNutritionPage(MealieModel):

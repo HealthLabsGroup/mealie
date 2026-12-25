@@ -21,6 +21,7 @@ from mealie.db.models.recipe.recipe import HealthLabsRecipeRevision
 from mealie.db.models.users import User
 from mealie.lang.providers import Translator
 from mealie.repos.all_repositories import get_repositories
+from mealie.schema.healthlabs.dietary import HealthLabsFoodDietaryOut
 from mealie.schema.healthlabs.identity import HealthLabsCapability
 from mealie.schema.healthlabs.recipe import (
     HealthLabsFoodOut,
@@ -37,6 +38,7 @@ from mealie.schema.recipe.recipe import HealthLabsRecipeScope as NativeRecipeSco
 from mealie.schema.recipe.recipe import Recipe
 from mealie.schema.user import PrivateUser
 from mealie.services.healthlabs.access_policy import RecipeAccessDenied, RecipeAccessPolicy
+from mealie.services.healthlabs.food_dietary_service import FoodDietaryService
 from mealie.services.healthlabs.nutrition_service import NutritionService
 from mealie.services.healthlabs.recipe_metadata_service import RecipeMetadataService, _ProjectionLookupCache
 from mealie.services.recipe.recipe_service import RecipeService
@@ -286,7 +288,12 @@ class RecipeApiService:
             )
         else:
             nutrition_metadata, metadata = metadata_service.project(recipe)
-        ingredients = [self._ingredient_out(item, nutrition_service=nutrition) for item in recipe.recipe_ingredient]
+        dietary = FoodDietaryService(source_session).get_many(
+            item.food.id for item in recipe.recipe_ingredient if item.food is not None and item.food.id is not None
+        )
+        ingredients = [
+            self._ingredient_out(item, dietary, nutrition_service=nutrition) for item in recipe.recipe_ingredient
+        ]
         instructions = [
             HealthLabsInstruction(
                 title=step.title,
@@ -332,6 +339,7 @@ class RecipeApiService:
             calculated_nutrition=calculated_nutrition,
             nutrition_metadata=nutrition_metadata,
             metadata=metadata,
+            dietary=FoodDietaryService.combine([item.dietary for item in ingredients]),
         )
 
     @staticmethod
@@ -415,8 +423,15 @@ class RecipeApiService:
             raise HealthLabsInvalidImage("Image content does not match its content type")
         return extension
 
-    def _ingredient_out(self, item, *, nutrition_service: NutritionService | None = None) -> HealthLabsIngredientOut:
+    def _ingredient_out(
+        self,
+        item,
+        dietary: dict[UUID, HealthLabsFoodDietaryOut],
+        *,
+        nutrition_service: NutritionService | None = None,
+    ) -> HealthLabsIngredientOut:
         nutrition = None
+        food_dietary = dietary.get(item.food.id) if item.food is not None else None
         if item.food is not None and item.food.id is not None:
             nutrition = (nutrition_service or self.nutrition).food_facts(
                 item.food.id,
@@ -431,6 +446,7 @@ class RecipeApiService:
                 plural_name=item.food.plural_name,
                 description=item.food.description or "",
                 nutrition=nutrition.food_match if nutrition is not None else None,
+                dietary=food_dietary,
             )
         unit = None
         if item.unit is not None and item.unit.id is not None:
@@ -450,6 +466,7 @@ class RecipeApiService:
             original_text=item.original_text,
             title=item.title,
             nutrition=nutrition,
+            dietary=food_dietary,
         )
 
     @staticmethod

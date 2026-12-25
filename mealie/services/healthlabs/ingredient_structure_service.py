@@ -1,11 +1,15 @@
+import re
 from collections.abc import Callable, Iterable
+from contextlib import nullcontext
 from typing import Any
 from uuid import UUID
 
 import sqlalchemy as sa
 from pydantic import UUID4
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
+from mealie.core.root_logger import get_logger
 from mealie.db.models.recipe import (
     IngredientFoodModel,
     IngredientUnitModel,
@@ -16,19 +20,36 @@ from mealie.lang.providers import Translator
 from mealie.schema.recipe import CreateIngredientFood, CreateIngredientUnit, IngredientFood, IngredientUnit
 from mealie.schema.recipe.recipe_ingredient import RecipeIngredient
 from mealie.schema.response.pagination import PaginationQuery
-from mealie.services.parser_services.ingredient_parser import BruteForceParser
+from mealie.services.healthlabs.food_names import known_foods, number_variants
+from mealie.services.parser_services.ingredient_parser import BruteForceParser, NLPParser
+
+logger = get_logger(__name__)
+
+MIN_CONFIDENCE = 0.8
+# The parser is often sure about text that is no food at all ("Serve with rice" scores 1.0),
+# so a food that nobody has listed yet needs more evidence than one that is already known.
+MIN_NEW_FOOD_CONFIDENCE = 0.95
+# The parser reads English only: in other languages it takes headings for foods.
+NEW_FOOD_NAME = re.compile(r"[a-zà-öø-ÿ]+(?:[ '’-][a-zà-öø-ÿ]+){0,4}")
+# "1 cup stock or 2 cups broth": the parsers put the other food into the note
+OTHER_FOOD_NOTE = re.compile(r"(?:or|and)\b", re.IGNORECASE)
+# A line that offers a choice or adds something names more than one food. Linking the first one
+# would hide the allergens of the other, so the line stays text.
+SECOND_FOOD = re.compile(r"\b(?:or|with|или|либо|або|чи)\b", re.IGNORECASE)
 
 
 class _ExactDataMatcher:
     def __init__(self, parser: BruteForceParser) -> None:
         query = PaginationQuery(page=1, per_page=-1)
+        units = parser.repos.ingredient_units.page_all(query).items
+        self.units_by_id = {unit.id: unit for unit in units}
         self.foods = self._unique_map(
             parser.repos.ingredient_foods.page_all(query).items,
             lambda item: (item.name, item.plural_name, *(alias.name for alias in item.aliases or [])),
             IngredientFoodModel.normalize,
         )
         self.units = self._unique_map(
-            parser.repos.ingredient_units.page_all(query).items,
+            units,
             lambda item: (
                 item.name,
                 item.plural_name,
@@ -72,6 +93,28 @@ class _ExactDataMatcher:
         name = unit if isinstance(unit, str) else unit.name
         return self.units.get(IngredientUnitModel.normalize(name))
 
+    def lookup_food(self, name: str) -> tuple[bool, IngredientFood | None]:
+        return self._lookup(self.foods, IngredientFoodModel.normalize(name))
+
+    def lookup_unit(self, name: str) -> IngredientUnit | None:
+        key = IngredientUnitModel.normalize(name)
+        # the parser spells metric units the American way
+        return self._lookup(self.units, key)[1] or self._lookup(self.units, key.replace("liter", "litre"))[1]
+
+    @staticmethod
+    def _lookup(items: dict[str, Any | None], key: str) -> tuple[bool, Any | None]:
+        """Whether the name is taken, and by which item; a name shared by several items has no answer."""
+        if key in items:
+            return True, items[key]
+        found = [items[variant] for variant in number_variants(key) if variant in items]
+        ids = {item.id if item is not None else None for item in found}
+        return bool(found), found[0] if len(ids) == 1 else None
+
+    def add_food(self, food: IngredientFood) -> None:
+        for name in (food.name, food.plural_name):
+            if name:
+                self.foods.setdefault(IngredientFoodModel.normalize(name), food)
+
 
 class IngredientStructureService:
     def __init__(self, session: Session, group_id: UUID4, translator: Translator) -> None:
@@ -80,6 +123,9 @@ class IngredientStructureService:
         self.parser = BruteForceParser(group_id, session, translator)
         self.matcher = _ExactDataMatcher(self.parser)
         self.parser.data_matcher = self.matcher  # type: ignore[assignment]
+        self.nlp_parser = NLPParser(group_id, session, translator)
+        self.nlp_parser.data_matcher = self.matcher  # type: ignore[assignment]
+        self.foods_created = 0
 
     @staticmethod
     def is_candidate(ingredient: RecipeIngredient) -> bool:
@@ -102,13 +148,99 @@ class IngredientStructureService:
         source = original_text or (ingredient.note or "").strip()
         if not source:
             return False
+        if SECOND_FOOD.search(source) and self.matcher.find_food_match(source) is None:
+            return False
 
         try:
             parsed = self.parser.parse_one_sync(source).ingredient
         except IndexError, TypeError, ValueError:
+            parsed = None
+
+        if parsed is not None and OTHER_FOOD_NOTE.match((parsed.note or "").strip()):
+            return False
+        if parsed is not None and self.apply_exact(ingredient, parsed):
+            return True
+        return self._apply_nlp(ingredient, source)
+
+    def _apply_nlp(self, ingredient: RecipeIngredient, source: str) -> bool:
+        """Link a line to a shared food, adding the food when the group has none. The unit is optional.
+
+        A doubtful line stays text. Nothing is committed here.
+        """
+        if whole_line := self.matcher.find_food_match(source):
+            self._apply(ingredient, source, quantity=None, unit=None, food=whole_line, note="")
+            return True
+
+        try:
+            result = self.nlp_parser.parse_one_sync(source)
+        except Exception:
+            # A line that cannot be read is still a valid line; saving the recipe must go on.
+            logger.warning("Ingredient line could not be parsed and stays text", exc_info=True)
             return False
 
-        return self.apply_exact(ingredient, parsed)
+        parsed, confidence = result.ingredient, result.confidence
+        note = (parsed.note or "").strip()
+        if parsed.food is None or parsed.substitutions or OTHER_FOOD_NOTE.match(note):
+            return False
+
+        quantity = parsed.quantity or None
+        scores = [confidence.food or 0]
+        if quantity is not None:
+            scores.append(confidence.quantity or 0)
+        unit = None
+        if parsed.unit is not None:
+            unit = self.matcher.lookup_unit(parsed.unit.name)
+            if unit is None or quantity is None:
+                return False
+            scores.append(confidence.unit or 0)
+        if min(scores) < MIN_CONFIDENCE:
+            return False
+
+        food = self._shared_food(parsed.food.name, has_quantity=quantity is not None, confidence=min(scores))
+        if food is None:
+            return False
+        self._apply(ingredient, source, quantity=quantity, unit=unit, food=food, note=note)
+        return True
+
+    def _shared_food(self, name: str, *, has_quantity: bool, confidence: float) -> IngredientFood | None:
+        taken, food = self.matcher.lookup_food(name)
+        if taken:
+            return food
+
+        name = " ".join(name.lower().split())
+        plural_name = None
+        if known := known_foods().get(IngredientFoodModel.normalize(name)):
+            name, plural_name = known
+        elif not has_quantity or confidence < MIN_NEW_FOOD_CONFIDENCE or not NEW_FOOD_NAME.fullmatch(name):
+            return None
+
+        food = self._create_food(name, plural_name)
+        if food is not None:
+            self.matcher.add_food(food)
+        return food
+
+    def _create_food(self, name: str, plural_name: str | None) -> IngredientFood | None:
+        if stored := self._stored_food(name):  # added after the catalogue was read
+            return stored
+        # The SQLite driver commits when a savepoint ends; it has a single writer, so there is no race to catch.
+        is_sqlite = self.session.get_bind().dialect.name == "sqlite"
+        try:
+            with nullcontext() if is_sqlite else self.session.begin_nested():
+                self.session.add(
+                    IngredientFoodModel(
+                        session=self.session, group_id=self.group_id, name=name, plural_name=plural_name, description=""
+                    )
+                )
+                self.session.flush()
+            self.foods_created += 1
+        except IntegrityError:
+            if is_sqlite:
+                raise
+            logger.info("Food was added by another request meanwhile; using that one")
+        return self._stored_food(name)
+
+    def _stored_food(self, name: str) -> IngredientFood | None:
+        return self.parser.repos.ingredient_foods.get_one(name, "name")
 
     def apply_exact(self, ingredient: RecipeIngredient, parsed: RecipeIngredient) -> bool:
         if not self.is_candidate(ingredient):
@@ -127,13 +259,28 @@ class IngredientStructureService:
         if not isinstance(food, IngredientFood) or not isinstance(unit, IngredientUnit):
             return False
 
-        ingredient.quantity = parsed.quantity
+        self._apply(
+            ingredient, source, quantity=parsed.quantity, unit=unit, food=food, note=(parsed.note or "").strip()
+        )
+        return True
+
+    @staticmethod
+    def _apply(
+        ingredient: RecipeIngredient,
+        source: str,
+        *,
+        quantity: float | None,
+        unit: IngredientUnit | None,
+        food: IngredientFood,
+        note: str,
+    ) -> None:
+        # a note that says something else than the line itself was written by a person
+        if not (ingredient.original_text or "").strip() or (ingredient.note or "").strip() in ("", source):
+            ingredient.note = note
+        ingredient.quantity = quantity
         ingredient.unit = unit
         ingredient.food = food
         ingredient.original_text = source
-        if not original_text or not ingredient.note:
-            ingredient.note = parsed.note.strip() if parsed.note else ""
-        return True
 
     def apply_selected(
         self,

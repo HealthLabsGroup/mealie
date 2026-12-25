@@ -354,7 +354,10 @@ def test_structure_backfill_requires_exact_complete_parse(
 
     assert dry_run["candidates"] == existing_candidates + 1
     assert dry_run["updated"] == 0
-    assert all(row.food_id is None and row.unit_id is None for row in rows)
+    # NUT-16.7: a bare food name was linked when the recipe was saved, without quantity and unit
+    assert [(row.food_id, row.unit_id) for row in rows] == [
+        (food.id if text == food_name else None, None) for text in original_texts
+    ]
 
     applied = backfill(session, apply=True, batch_size=2)
     session.expire_all()
@@ -374,7 +377,9 @@ def test_structure_backfill_requires_exact_complete_parse(
         food.id,
         original_texts[0],
     )
-    assert all(row.food_id is None and row.unit_id is None for row in rows[1:])
+    assert [(row.food_id, row.unit_id) for row in rows[1:]] == [
+        (food.id if text == food_name else None, None) for text in original_texts[1:]
+    ]
     assert [row.original_text for row in rows] == original_texts
 
     repeated = backfill(session, apply=True, batch_size=2)

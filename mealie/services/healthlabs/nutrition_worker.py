@@ -91,6 +91,7 @@ class NutritionReconciliationWorker:
         self.group_id = group_id
         self.should_stop = should_stop
         self.provider_exhausted = False
+        self._structure_services: dict[UUID, IngredientStructureService] = {}
         self._fixed_now = now
         self.now = now or get_utc_now()
         self.fingerprints = NutritionFingerprintService(
@@ -135,6 +136,7 @@ class NutritionReconciliationWorker:
                     review_required += 1
             except Exception as exc:
                 self.session.rollback()
+                self._structure_services.clear()  # may hold a food that was just rolled back
                 terminal = self._record_failure(work_id, exc)
                 failed += int(terminal)
 
@@ -458,7 +460,10 @@ class NutritionReconciliationWorker:
             original_text=ingredient.original_text,
             title=ingredient.title,
         )
-        service = IngredientStructureService(self.session, work.group_id, get_locale_provider())
+        service = self._structure_services.get(work.group_id)
+        if service is None:
+            service = IngredientStructureService(self.session, work.group_id, get_locale_provider())
+            self._structure_services[work.group_id] = service
         if service.structure(value):
             self._apply_ingredient(ingredient, value)
             work.state = "completed"
@@ -541,10 +546,9 @@ class NutritionReconciliationWorker:
     @staticmethod
     def _apply_ingredient(ingredient: RecipeIngredientModel, value: RecipeIngredient) -> None:
         assert isinstance(value.food, IngredientFood) and value.food.id is not None
-        assert isinstance(value.unit, IngredientUnit) and value.unit.id is not None
         ingredient.quantity = value.quantity
         ingredient.food_id = value.food.id
-        ingredient.unit_id = value.unit.id
+        ingredient.unit_id = value.unit.id if isinstance(value.unit, IngredientUnit) else None
         ingredient.note = value.note
         ingredient.original_text = value.original_text
 
@@ -765,7 +769,12 @@ class NutritionReconciliationWorker:
         work.attempt_count += 1
         work.lease_expires_at = None
         work.last_error = type(exc).__name__[:255]
-        if work.attempt_count >= 3:
+        if work.attempt_count >= 3 and work.kind == "ingredient_structure":
+            # The line is still readable text; a person can link it without the provider.
+            work.state = "review_required"
+            work.result = {"reason": "attempts_exhausted"}
+            terminal = False
+        elif work.attempt_count >= 3:
             work.state = "failed"
             terminal = True
         else:

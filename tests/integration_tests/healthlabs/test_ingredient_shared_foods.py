@@ -1,0 +1,343 @@
+"""Text lines become amounts of shared foods without an AI provider (NUT-16.6, NUT-16.7, NUT-16.8)."""
+
+import asyncio
+import runpy
+from datetime import UTC, datetime
+from pathlib import Path
+from uuid import uuid4
+
+import pytest
+import sqlalchemy as sa
+
+from mealie.db.models.healthlabs import HealthLabsNutritionWork
+from mealie.db.models.recipe import IngredientFoodModel, RecipeIngredientModel
+from mealie.lang.providers import get_locale_provider
+from mealie.schema.recipe import Recipe, RecipeIngredient, SaveIngredientFood, SaveIngredientUnit
+from mealie.schema.recipe.recipe_ingredient import CreateIngredientFoodAlias
+from mealie.services.healthlabs import nutrition_worker
+from mealie.services.healthlabs.ingredient_structure_service import IngredientStructureService
+from mealie.services.healthlabs.nutrition_worker import NutritionReconciliationWorker
+from tests.utils import TestUser
+
+NOW = datetime(2026, 12, 25, 12, tzinfo=UTC)
+BACKFILL = Path(__file__).parents[3] / "scripts/healthlabs/backfill-ingredient-structure.py"
+
+
+def _line(user: TestUser, text: str) -> RecipeIngredientModel:
+    session = user.repos.session
+    recipe = user.repos.recipes.create(
+        Recipe(
+            user_id=user.user_id,
+            group_id=user.group_id,
+            household_id=user.household_id,
+            name=f"Shared foods {uuid4()}",
+        )
+    )
+    row = RecipeIngredientModel(
+        session=session, group_id=user.group_id, recipe_id=recipe.id, position=0, original_text=text
+    )
+    session.add(row)
+    session.commit()
+    return row
+
+
+def _food(user: TestUser, name: str, **kwargs):
+    return user.repos.ingredient_foods.create(SaveIngredientFood(group_id=user.group_id, name=name, **kwargs))
+
+
+def _unit(user: TestUser, name: str, **kwargs):
+    return user.repos.ingredient_units.create(SaveIngredientUnit(group_id=user.group_id, name=name, **kwargs))
+
+
+def _food_names(user: TestUser) -> list[str]:
+    return sorted(
+        user.repos.session.scalars(
+            sa.select(IngredientFoodModel.name).where(IngredientFoodModel.group_id == user.group_id)
+        )
+    )
+
+
+def _service(user: TestUser) -> IngredientStructureService:
+    return IngredientStructureService(user.repos.session, user.group_id, get_locale_provider())
+
+
+def _work(user: TestUser, row: RecipeIngredientModel) -> HealthLabsNutritionWork | None:
+    return user.repos.session.scalar(
+        sa.select(HealthLabsNutritionWork).where(
+            HealthLabsNutritionWork.kind == "ingredient_structure",
+            HealthLabsNutritionWork.target_id == str(row.id),
+        )
+    )
+
+
+def _run(user: TestUser) -> None:
+    for _ in range(4):
+        asyncio.run(
+            NutritionReconciliationWorker(user.repos.session, group_id=user.group_id, batch_size=60, now=NOW).run()
+        )
+    user.repos.session.expire_all()
+
+
+def test_nut_16_6_line_becomes_amount_of_shared_food(unique_user_fn_scoped: TestUser) -> None:
+    user = unique_user_fn_scoped
+    unit = _unit(user, "tablespoon", plural_name="tablespoons", abbreviation="tbsp")
+    food = _food(user, "olive oil")
+    row = _line(user, "2 tbsp olive oil")
+
+    _run(user)
+
+    assert (row.quantity, row.unit_id, row.food_id) == (2, unit.id, food.id)
+    assert row.original_text == "2 tbsp olive oil"
+
+
+@pytest.mark.parametrize("stored", [{"name": "egg"}, {"name": "egg", "plural_name": "eggs"}, {"name": "eggs"}])
+def test_nut_16_7_line_without_a_unit_links_the_shared_food(unique_user_fn_scoped: TestUser, stored: dict) -> None:
+    user = unique_user_fn_scoped
+    food = _food(user, **stored)
+    row = _line(user, "5 large eggs")
+
+    _run(user)
+
+    assert (row.quantity, row.unit_id, row.food_id) == (5, None, food.id)
+    assert (row.original_text, row.note) == ("5 large eggs", "large")
+    assert _food_names(user) == [stored["name"]]
+
+
+def test_nut_16_7_line_without_a_quantity_links_a_known_food(unique_user_fn_scoped: TestUser) -> None:
+    user = unique_user_fn_scoped
+    row = _line(user, "salt, to taste")
+
+    _run(user)
+
+    assert row.food_id is not None
+    assert (row.quantity, row.unit_id, row.note) == (None, None, "to taste")
+    assert _food_names(user) == ["salt"]
+
+
+def test_nut_16_8_missing_food_is_added_once_and_shared(unique_user_fn_scoped: TestUser) -> None:
+    user = unique_user_fn_scoped
+    lines = [_line(user, text) for text in ("5 large eggs", "1 egg", "2 Eggs, beaten", "3 gorbleflax", "1 Gorbleflax")]
+
+    _run(user)
+
+    assert all(row.food_id is not None for row in lines)
+    assert len({row.food_id for row in lines[:3]}) == 1
+    assert len({row.food_id for row in lines[3:]}) == 1
+    assert _food_names(user) == ["egg", "gorbleflax"]
+
+
+def test_nut_16_8_alias_is_matched_before_adding_a_food(unique_user_fn_scoped: TestUser) -> None:
+    user = unique_user_fn_scoped
+    food = _food(user, "aubergine", aliases=[CreateIngredientFoodAlias(name="eggplant")])
+    row = _line(user, "2 eggplants")
+
+    _run(user)
+
+    assert row.food_id == food.id
+    assert _food_names(user) == ["aubergine"]
+
+
+def test_nut_16_8_concurrently_added_food_is_reused(unique_user_fn_scoped: TestUser) -> None:
+    user = unique_user_fn_scoped
+    service = _service(user)
+    food = _food(user, "gorbleflax")  # added after the service read the catalogue
+
+    line = RecipeIngredient(original_text="2 gorbleflax", note="")
+
+    assert service.structure(line)
+    assert line.food is not None and line.food.id == food.id
+    assert _food_names(user) == ["gorbleflax"]
+
+
+def test_nut_16_8_food_added_in_the_same_moment_is_reused(unique_user_fn_scoped: TestUser, monkeypatch) -> None:
+    user = unique_user_fn_scoped
+    if user.repos.session.get_bind().dialect.name == "sqlite":
+        pytest.skip("SQLite has a single writer")
+    service = _service(user)
+    food = _food(user, "gorbleflax")
+    stored_food = service._stored_food
+    calls: list[str] = []
+
+    def not_yet_visible(name: str):
+        calls.append(name)
+        return stored_food(name) if len(calls) > 1 else None
+
+    monkeypatch.setattr(service, "_stored_food", not_yet_visible)
+
+    line = RecipeIngredient(original_text="2 gorbleflax", note="")
+
+    assert service.structure(line)
+    assert line.food is not None and line.food.id == food.id
+    assert (service.foods_created, _food_names(user)) == (0, ["gorbleflax"])
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Serve with rice",
+        "see note",
+        "---",
+        "changed-1f2e",
+        "For the sauce",
+        "Preheat the oven to 180C",
+        "something mysterious",
+        "2 ложки олії",
+        "salt and pepper",
+        "butter or margarine",
+        "1 cup stock or 2 cups broth",
+        "100 g flour",  # the group has no gram: 100 without a unit would be wrong
+    ],
+)
+def test_nut_16_8_doubtful_line_stays_text_for_review(unique_user_fn_scoped: TestUser, text: str) -> None:
+    user = unique_user_fn_scoped
+    _unit(user, "cup", plural_name="cups")
+    row = _line(user, text)
+
+    _run(user)
+
+    work = _work(user, row)
+    assert work is not None and work.state == "review_required"
+    assert (row.food_id, row.unit_id, row.original_text) == (None, None, text)
+    assert _food_names(user) == []
+
+
+def test_nut_16_8_offered_alternative_keeps_the_line_as_text(unique_user_fn_scoped: TestUser) -> None:
+    user = unique_user_fn_scoped
+    _unit(user, "cup", plural_name="cups")
+    _food(user, "oat milk")
+    row = _line(user, "1 cup oat milk (or milk)")
+
+    _run(user)
+
+    assert row.food_id is None
+    assert _food_names(user) == ["oat milk"]
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "300 g prawns or mussels",
+        "300 ml cashew milk (or use oat milk)",
+        "1 egg, beaten with 2 tsp milk",
+        "2 tbsp olive oil and butter",
+        "2 порции:",
+        "7 НЕДЕЛЯ",
+    ],
+)
+def test_nut_16_8_line_with_a_second_food_or_a_heading_stays_text(unique_user_fn_scoped: TestUser, text: str) -> None:
+    user = unique_user_fn_scoped
+    _unit(user, "gram", abbreviation="g")
+    _unit(user, "milliliter", abbreviation="ml")
+    _unit(user, "tablespoon", abbreviation="tbsp")
+    known = ["butter", "cashew milk", "egg", "milk", "mussels", "olive oil", "prawns"]
+    for name in known:
+        _food(user, name)
+    row = _line(user, text)
+
+    _run(user)
+
+    assert row.food_id is None
+    assert _food_names(user) == known
+
+
+def test_nut_16_8_ambiguous_alias_is_not_guessed(unique_user_fn_scoped: TestUser) -> None:
+    user = unique_user_fn_scoped
+    names = ["red pepper", "white pepper"]
+    for name in names:
+        _food(user, name, aliases=[CreateIngredientFoodAlias(name="pepper")])
+    row = _line(user, "2 pepper")
+
+    _run(user)
+
+    assert row.food_id is None
+    assert _food_names(user) == names
+
+
+@pytest.mark.parametrize("state", ["failed", "review_required"])
+def test_nut_16_7_work_parked_by_the_old_parser_is_read_again(
+    unique_user_fn_scoped: TestUser, monkeypatch, state: str
+) -> None:
+    user = unique_user_fn_scoped
+    food = _food(user, "egg", plural_name="eggs")
+    row = _line(user, "5 large eggs")
+    worker = NutritionReconciliationWorker(user.repos.session, group_id=user.group_id, now=NOW)
+    # The fingerprint as it was calculated before the parser version became part of it
+    fingerprints = worker.fingerprints
+    old_fingerprint = fingerprints._hash(
+        row.original_text,
+        row.quantity,
+        row.note,
+        row.title,
+        fingerprints.catalogue(user.group_id),
+        False,
+        fingerprints.provider(user.group_id),
+    )
+    user.repos.session.add(
+        HealthLabsNutritionWork(
+            kind="ingredient_structure",
+            target_id=str(row.id),
+            group_id=user.group_id,
+            input_sha256=old_fingerprint,
+            state=state,
+            attempt_count=3,
+            next_attempt_at=NOW,
+        )
+    )
+    user.repos.session.commit()
+
+    worker._discover_ingredients(20)
+    user.repos.session.commit()
+    work = _work(user, row)
+    assert work is not None and (work.state, work.attempt_count) == ("pending", 0)
+
+    _run(user)
+    assert row.food_id == food.id
+
+
+def test_nut_16_8_parser_crash_does_not_break_saving(unique_user_fn_scoped: TestUser, monkeypatch) -> None:
+    service = _service(unique_user_fn_scoped)
+
+    def crash(_text: str):
+        raise LookupError("tagger data is missing")
+
+    monkeypatch.setattr(service.nlp_parser, "parse_one_sync", crash)
+
+    assert service.structure(RecipeIngredient(original_text="2 gorbleflax")) is False
+
+
+def test_nut_16_8_rolled_back_food_is_not_reused(unique_user_fn_scoped: TestUser, monkeypatch) -> None:
+    """A food rolled back with its failed line must not be linked by the next line."""
+    user = unique_user_fn_scoped
+    lines = [_line(user, "1 gorbleflax"), _line(user, "2 gorbleflax")]
+    original = NutritionReconciliationWorker._apply_ingredient
+    failed: list[int] = []
+
+    def fail_once(ingredient, value):
+        if not failed:
+            failed.append(ingredient.id)
+            raise RuntimeError
+        original(ingredient, value)
+
+    monkeypatch.setattr(nutrition_worker.NutritionReconciliationWorker, "_apply_ingredient", staticmethod(fail_once))
+    _run(user)
+
+    food_id = user.repos.session.scalar(
+        sa.select(IngredientFoodModel.id).where(IngredientFoodModel.group_id == user.group_id)
+    )
+    assert food_id is not None
+    assert {row.food_id for row in lines if row.id not in failed} == {food_id}
+
+
+def test_nut_16_8_backfill_dry_run_adds_nothing(unique_user_fn_scoped: TestUser) -> None:
+    user = unique_user_fn_scoped
+    backfill = runpy.run_path(str(BACKFILL))["backfill_ingredient_structure"]
+    lines = [_line(user, "3 gorbleflax"), _line(user, "1 gorbleflax")]
+
+    dry_run = backfill(user.repos.session, apply=False, batch_size=1)
+    assert dry_run["candidates"] >= 2 and dry_run["foods_created"] >= 1 and dry_run["updated"] == 0
+    assert _food_names(user) == []
+
+    backfill(user.repos.session, apply=True, batch_size=1)
+    user.repos.session.expire_all()
+    assert _food_names(user) == ["gorbleflax"]
+    assert len({row.food_id for row in lines}) == 1 and lines[0].food_id is not None

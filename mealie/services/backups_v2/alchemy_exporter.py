@@ -69,6 +69,7 @@ class AlchemyExporter(BaseService):
         "next_attempt_at",
         "completed_date",
         "completed_at",
+        "checked_at",
         "copied_at",
         "cooked_at",
         "granted_at",

@@ -283,7 +283,7 @@ class NLPParser(ABCIngredientParser):
 
         return self.find_ingredient_match(parsed_ingredient)
 
-    async def parse_one(self, ingredient_string: str) -> ParsedIngredient:
+    def parse_one_sync(self, ingredient_string: str) -> ParsedIngredient:
         from ingredient_parser import parse_ingredient
 
         database_units = {}
@@ -298,6 +298,9 @@ class NLPParser(ABCIngredientParser):
 
         parsed_ingredient = parse_ingredient(ingredient_string, custom_units=database_units)
         return self._convert_ingredient(parsed_ingredient)
+
+    async def parse_one(self, ingredient_string: str) -> ParsedIngredient:
+        return self.parse_one_sync(ingredient_string)
 
     async def parse(self, ingredients: list[str]) -> list[ParsedIngredient]:
         return [await self.parse_one(ingredient) for ingredient in ingredients]

@@ -1,0 +1,214 @@
+"""Allergens and diets belong to the food and count in every recipe (NUT-16.1, 16.3, 16.4, 16.5)."""
+
+from collections.abc import Callable
+from uuid import UUID, uuid4
+
+import pytest
+import sqlalchemy as sa
+from fastapi.testclient import TestClient
+from pydantic import ValidationError
+
+from mealie.db.models.healthlabs import HealthLabsFoodDietary
+from mealie.db.models.users import User
+from mealie.repos.repository_factory import AllRepositories
+from mealie.schema.healthlabs.dietary import (
+    HealthLabsAllergen,
+    HealthLabsDiet,
+    HealthLabsDietaryStatus,
+    HealthLabsFoodDietaryWrite,
+)
+from mealie.services.healthlabs.food_dietary_service import FoodDietaryService
+
+ALLERGENS = {
+    "gluten",
+    "milk",
+    "eggs",
+    "fish",
+    "crustaceans",
+    "molluscs",
+    "peanuts",
+    "tree_nuts",
+    "soy",
+    "sesame",
+    "celery",
+    "mustard",
+    "lupin",
+    "sulphites",
+}
+DIETS = {"vegetarian", "vegan", "pescatarian"}
+CONTAINS = HealthLabsDietaryStatus.CONTAINS
+FREE = HealthLabsDietaryStatus.DOESNT_CONTAIN
+
+
+def _checked(food_id: str, **overrides) -> HealthLabsFoodDietaryWrite:
+    return HealthLabsFoodDietaryWrite(
+        food_id=food_id,
+        allergens={**dict.fromkeys(HealthLabsAllergen, FREE), **overrides},
+        diets=dict.fromkeys(HealthLabsDiet, FREE),
+        source="rules",
+    )
+
+
+def _create(api_client: TestClient, headers: dict, ingredients: list[dict]) -> dict:
+    response = api_client.post(
+        "/api/healthlabs/v1/recipes",
+        json={"name": f"Dietary {uuid4()}", "servings": 1, "ingredients": ingredients},
+        headers={**headers, "Idempotency-Key": f"create-{uuid4()}"},
+    )
+    assert response.status_code == 201, response.text
+    return response.json()
+
+
+def _read(api_client: TestClient, headers: dict, recipe: dict) -> dict:
+    response = api_client.get(f"/api/healthlabs/v1/recipes/{recipe['id']}", headers=headers)
+    assert response.status_code == 200
+    return response.json()
+
+
+def _group_id(database: AllRepositories, identity: dict) -> UUID:
+    user = database.session.get(User, identity["userId"])
+    assert user is not None
+    return user.group_id
+
+
+def test_nut_16_1_unchecked_never_reads_as_free(
+    api_client: TestClient, healthlabs_provision: Callable, unfiltered_database: AllRepositories
+) -> None:
+    identity, headers = healthlabs_provision()
+    recipe = _create(
+        api_client,
+        headers,
+        [{"quantity": 1, "food": {"name": "tahini"}}, {"quantity": 1, "food": {"name": "rice"}}, {"note": "see note"}],
+    )
+    tahini = recipe["ingredients"][0]["food"]["id"]
+    session = unfiltered_database.session
+    FoodDietaryService(session).upsert_many(
+        _group_id(unfiltered_database, identity),
+        [HealthLabsFoodDietaryWrite(food_id=tahini, allergens={"sesame": "contains"}, diets={}, source="rules")],
+    )
+    session.commit()
+
+    result = _read(api_client, headers, recipe)
+    partial, unchecked, text = result["ingredients"]
+
+    assert set(partial["dietary"]["allergens"]) == ALLERGENS
+    assert set(partial["dietary"]["diets"]) == DIETS
+    assert partial["dietary"]["allergens"]["sesame"] == "contains"
+    assert partial["dietary"]["allergens"]["milk"] == "couldnt_check"
+    assert partial["dietary"]["diets"]["vegan"] == "couldnt_check"
+    assert (partial["dietary"]["source"], partial["food"]["dietary"]) == ("rules", partial["dietary"])
+    assert partial["dietary"]["checkedAt"]
+    assert unchecked["dietary"] is None and unchecked["food"]["dietary"] is None
+    assert text["dietary"] is None
+    assert "doesnt_contain" not in {*result["dietary"]["allergens"].values(), *result["dietary"]["diets"].values()}
+
+
+def test_nut_16_3_food_counts_in_every_recipe_without_a_nutrient_match(
+    api_client: TestClient, healthlabs_provision: Callable, unfiltered_database: AllRepositories
+) -> None:
+    identity, headers = healthlabs_provision()
+    recipes = [_create(api_client, headers, [{"quantity": n, "food": {"name": "tahini"}}]) for n in (1, 2)]
+    food_id = recipes[0]["ingredients"][0]["food"]["id"]
+    session = unfiltered_database.session
+    FoodDietaryService(session).upsert_many(
+        _group_id(unfiltered_database, identity), [_checked(food_id, sesame=CONTAINS)]
+    )
+    session.commit()
+
+    for recipe in recipes:
+        result = _read(api_client, headers, recipe)
+        assert result["dietary"]["allergens"]["sesame"] == "contains"
+        assert result["dietary"]["allergens"]["milk"] == "doesnt_contain"
+        assert result["ingredients"][0]["nutrition"]["foodMatch"] is None
+
+    listed = api_client.get("/api/healthlabs/v1/recipes", params={"q": "Dietary"}, headers=headers).json()["items"]
+    marks = {item["id"]: item["dietary"]["allergens"]["sesame"] for item in listed}
+    assert [marks[recipe["id"]] for recipe in recipes] == ["contains", "contains"]
+    food = api_client.get(f"/api/healthlabs/v1/nutrition/foods/{food_id}", headers=headers).json()
+    foods = api_client.get("/api/healthlabs/v1/nutrition/foods", headers=headers).json()["items"]
+    assert food["dietary"]["allergens"]["sesame"] == "contains"
+    assert [item["dietary"] for item in foods] == [food["dietary"]]
+
+
+def test_nut_16_4_adding_an_unchecked_food_makes_the_recipe_unknown(
+    api_client: TestClient, healthlabs_provision: Callable, unfiltered_database: AllRepositories
+) -> None:
+    identity, headers = healthlabs_provision()
+    group_id = _group_id(unfiltered_database, identity)
+    session = unfiltered_database.session
+    recipe = _create(api_client, headers, [{"title": "Base", "quantity": 1, "food": {"name": "rice"}}])
+    FoodDietaryService(session).upsert_many(group_id, [_checked(recipe["ingredients"][0]["food"]["id"])])
+    session.commit()
+    checked = _read(api_client, headers, recipe)
+    assert set(checked["dietary"]["allergens"].values()) == {"doesnt_contain"}
+
+    changed = api_client.put(
+        f"/api/healthlabs/v1/recipes/{recipe['id']}",
+        json={
+            "name": recipe["name"],
+            "ingredients": [
+                {"quantity": 1, "food": {"id": recipe["ingredients"][0]["food"]["id"], "name": "rice"}},
+                {"quantity": 1, "food": {"name": "new food"}},
+            ],
+        },
+        headers={**headers, "Idempotency-Key": f"update-{uuid4()}"},
+    ).json()
+    assert set(changed["dietary"]["allergens"].values()) == {"couldnt_check"}
+    assert set(changed["dietary"]["diets"].values()) == {"couldnt_check"}
+
+    FoodDietaryService(session).upsert_many(
+        group_id,
+        [_checked(changed["ingredients"][1]["food"]["id"], milk=HealthLabsDietaryStatus.DEPENDS_ON_PRODUCT)],
+    )
+    session.commit()
+    result = _read(api_client, headers, recipe)["dietary"]["allergens"]
+    assert (result["milk"], result["eggs"]) == ("depends_on_product", "doesnt_contain")
+
+
+def test_nut_16_4_recipe_without_ingredients_is_unknown(api_client: TestClient, healthlabs_provision: Callable) -> None:
+    _, headers = healthlabs_provision()
+    recipe = _create(api_client, headers, [])
+    assert set(recipe["dietary"]["allergens"].values()) == {"couldnt_check"}
+
+
+def test_nut_16_3_bulk_upsert_replaces_rows_and_stays_in_its_group(
+    api_client: TestClient, healthlabs_provision: Callable, unfiltered_database: AllRepositories
+) -> None:
+    identity, headers = healthlabs_provision()
+    other_identity, _ = healthlabs_provision()
+    group_id = _group_id(unfiltered_database, identity)
+    session = unfiltered_database.session
+    recipe = _create(api_client, headers, [{"food": {"name": name}} for name in ("tahini", "rice")])
+    first, second = (item["food"]["id"] for item in recipe["ingredients"])
+    service = FoodDietaryService(session)
+
+    assert service.upsert_many(group_id, [_checked(first)]) == 1
+    session.commit()
+    assert service.upsert_many(group_id, [_checked(first, sesame=CONTAINS), _checked(second)]) == 2
+    session.commit()
+    session.expire_all()
+    rows = session.scalars(
+        sa.select(HealthLabsFoodDietary).where(HealthLabsFoodDietary.ingredient_food_id == UUID(first))
+    ).all()
+    assert [row.allergens["sesame"] for row in rows] == ["contains"]
+
+    other_group = _group_id(unfiltered_database, other_identity)
+    if other_group != group_id:
+        with pytest.raises(LookupError):
+            service.upsert_many(other_group, [_checked(first)])
+    with pytest.raises(LookupError):
+        service.upsert_many(group_id, [_checked(str(uuid4()))])
+
+
+@pytest.mark.parametrize(
+    "values",
+    [
+        {"allergens": {"kiwi": "contains"}},
+        {"allergens": {"milk": "no"}},
+        {"diets": {"keto": "contains"}},
+        {"source": " "},
+    ],
+)
+def test_nut_16_1_unsupported_marks_are_rejected(values: dict) -> None:
+    with pytest.raises(ValidationError):
+        HealthLabsFoodDietaryWrite(**{"food_id": uuid4(), "allergens": {}, "diets": {}, "source": "rules", **values})

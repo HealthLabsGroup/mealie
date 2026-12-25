@@ -73,10 +73,10 @@ def backfill_ingredient_structure(
 
             counts["candidates"] += 1
             if apply:
-                row.quantity = ingredient.quantity
-                assert isinstance(ingredient.unit, IngredientUnit)
+                if ingredient.quantity is not None:
+                    row.quantity = ingredient.quantity
                 assert isinstance(ingredient.food, IngredientFood)
-                row.unit_id = ingredient.unit.id
+                row.unit_id = ingredient.unit.id if isinstance(ingredient.unit, IngredientUnit) else None
                 row.food_id = ingredient.food.id
                 row.note = ingredient.note
                 row.original_text = ingredient.original_text
@@ -85,13 +85,16 @@ def backfill_ingredient_structure(
         last_id = batch[-1][0].id
         if apply:
             session.commit()
+        else:
+            session.rollback()  # foods added while reading the lines
 
+    counts["foods_created"] = sum(service.foods_created for service in services.values())
     return counts
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Structure exact legacy recipe ingredients")
-    parser.add_argument("--apply", action="store_true", help="Persist exact matches; default is a dry run")
+    parser = argparse.ArgumentParser(description="Link plain recipe lines to shared foods")
+    parser.add_argument("--apply", action="store_true", help="Persist the links and new foods; default is a dry run")
     parser.add_argument("--batch-size", type=int, default=500)
     args = parser.parse_args()
 

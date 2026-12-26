@@ -130,6 +130,40 @@ def test_nut_16_3_food_counts_in_every_recipe_without_a_nutrient_match(
     assert [item["dietary"] for item in foods] == [food["dietary"]]
 
 
+def test_nut_16_12_a_choice_counts_every_food_in_it(
+    api_client: TestClient, healthlabs_provision: Callable, unfiltered_database: AllRepositories
+) -> None:
+    identity, headers = healthlabs_provision()
+    recipe = _create(api_client, headers, [{"quantity": 2, "food": {"name": "olive oil or ghee"}}])
+    session = unfiltered_database.session
+    FoodDietaryService(session).upsert_many(
+        _group_id(unfiltered_database, identity),
+        [_checked(recipe["ingredients"][0]["food"]["id"], milk=HealthLabsDietaryStatus.DEPENDS_ON_PRODUCT)],
+    )
+    session.commit()
+
+    allergens = _read(api_client, headers, recipe)["dietary"]["allergens"]
+
+    assert (allergens["milk"], allergens["eggs"]) == ("depends_on_product", "doesnt_contain")
+
+
+def test_nut_16_13_a_heading_over_a_line_is_not_an_ingredient(
+    api_client: TestClient, healthlabs_provision: Callable, unfiltered_database: AllRepositories
+) -> None:
+    identity, headers = healthlabs_provision()
+    recipe = _create(api_client, headers, [{"title": "for 2 servings:", "quantity": 1, "food": {"name": "rice"}}])
+    session = unfiltered_database.session
+    FoodDietaryService(session).upsert_many(
+        _group_id(unfiltered_database, identity), [_checked(recipe["ingredients"][0]["food"]["id"])]
+    )
+    session.commit()
+
+    result = _read(api_client, headers, recipe)
+
+    assert [line["title"] for line in result["ingredients"]] == ["for 2 servings:"]
+    assert set(result["dietary"]["allergens"].values()) == {"doesnt_contain"}
+
+
 def test_nut_16_4_adding_an_unchecked_food_makes_the_recipe_unknown(
     api_client: TestClient, healthlabs_provision: Callable, unfiltered_database: AllRepositories
 ) -> None:

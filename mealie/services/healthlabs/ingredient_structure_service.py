@@ -37,6 +37,9 @@ OTHER_FOOD_NOTE = re.compile(r"(?:or|and)\b", re.IGNORECASE)
 # would hide the allergens of the other, so the line stays text.
 SECOND_FOOD = re.compile(r"\b(?:or|with|или|либо|або|чи)\b", re.IGNORECASE)
 
+# The provider may drop the second food without a word, so what the line itself says decides.
+ANOTHER_FOOD = re.compile(r"\b(?:and|plus|и|та|й|плюс)\b|[&+]|[^\W\d]\s*/\s*[^\W\d]", re.IGNORECASE)
+
 
 class _ExactDataMatcher:
     def __init__(self, parser: BruteForceParser) -> None:
@@ -263,6 +266,19 @@ class IngredientStructureService:
             ingredient, source, quantity=parsed.quantity, unit=unit, food=food, note=(parsed.note or "").strip()
         )
         return True
+
+    def apply_provider(self, ingredient: RecipeIngredient, parsed: RecipeIngredient) -> bool:
+        """Use a line read by an AI provider, unless the line may name more than one food."""
+        source = (ingredient.original_text or "").strip() or (ingredient.note or "").strip()
+        note = (parsed.note or "").strip()
+        if (
+            SECOND_FOOD.search(source)
+            or ANOTHER_FOOD.search(source)
+            or OTHER_FOOD_NOTE.match(note)
+            or parsed.substitutions
+        ):
+            return False
+        return self.apply_exact(ingredient, parsed)
 
     @staticmethod
     def _apply(

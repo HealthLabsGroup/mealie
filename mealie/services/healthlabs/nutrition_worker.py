@@ -518,7 +518,7 @@ class NutritionReconciliationWorker:
             self._requeue_ingredient(work, ingredient, current_fingerprint)
             return
         service = IngredientStructureService(self.session, work.group_id, get_locale_provider())
-        if service.apply_exact(value, parsed.ingredient):
+        if service.apply_provider(value, parsed.ingredient):
             expected = (ingredient.original_text, ingredient.quantity, ingredient.note, ingredient.title)
             if self._apply_provider_ingredient(ingredient, value, expected):
                 work.state = "completed"

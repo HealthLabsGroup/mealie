@@ -5,6 +5,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime, time, timedelta
 from decimal import Decimal
+from hashlib import sha256
 from uuid import UUID
 
 import sqlalchemy as sa
@@ -382,9 +383,20 @@ class NutritionReconciliationWorker:
         work.next_attempt_at = self.now
         work.lease_expires_at = None
         work.provider_requested_at = None
-        work.result = None
+        # What the provider said about a line outlives a change of the food list: see _already_read.
+        if not (kind == "ingredient_structure" and (work.result or {}).get("lineSha256")):
+            work.result = None
         work.last_error = None
         return 1
+
+    @staticmethod
+    def _line_sha256(ingredient: RecipeIngredientModel) -> str:
+        source = (ingredient.original_text or "").strip() or (ingredient.note or "").strip()
+        return sha256(source.encode()).hexdigest()
+
+    def _already_read(self, work: HealthLabsNutritionWork, ingredient: RecipeIngredientModel) -> bool:
+        """The provider read this very text and gave no usable answer, so do not pay for it again."""
+        return (work.result or {}).get("lineSha256") == self._line_sha256(ingredient)
 
     def _due_work_ids(self) -> list[UUID]:
         due = sa.and_(
@@ -469,6 +481,9 @@ class NutritionReconciliationWorker:
             work.state = "completed"
             work.result = None
             return
+        if self._already_read(work, ingredient):
+            work.state = "review_required"
+            return
         if not self.provider_enabled or self.deterministic_only:
             work.state = "review_required"
             work.result = {"reason": "provider_disabled"}
@@ -532,6 +547,7 @@ class NutritionReconciliationWorker:
         work.state = "review_required"
         work.result = {
             "reason": "ingredient_suggestion",
+            "lineSha256": self._line_sha256(ingredient),
             "suggestion": {
                 "quantity": suggestion.quantity,
                 "unit": suggestion.unit.name if suggestion.unit is not None else None,

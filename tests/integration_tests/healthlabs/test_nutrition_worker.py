@@ -1,4 +1,5 @@
 import asyncio
+import hashlib
 import json
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
@@ -1459,6 +1460,7 @@ def test_ambiguous_provider_suggestion_is_sanitized_and_not_repeated(
     assert work.state == "review_required"
     assert work.result == {
         "reason": "ingredient_suggestion",
+        "lineSha256": hashlib.sha256(source.encode()).hexdigest(),
         "suggestion": {"quantity": 3.0, "unit": "mystery unit", "food": "mystery food", "note": ""},
     }
     assert source not in json.dumps(work.result)
@@ -1642,3 +1644,53 @@ def test_runtime_reconciliation_parser_transport_and_suggestion_audit(unique_use
     assert work.result["executionProvider"]["id"] == str(identity)
     assert work.result["executionProvider"]["model"] == "gpt-5.6-sol"
     assert "fake-session-secret" not in repr(work.result)
+
+
+def test_nut_16_9_an_unclear_line_is_read_by_the_ai_once(unique_user_fn_scoped: TestUser, monkeypatch) -> None:
+    user = unique_user_fn_scoped
+    token = uuid4().hex
+    user.repos.ingredient_units.create(SaveIngredientUnit(group_id=user.group_id, name="cup"))
+    ingredient = _recipe_ingredients(user, [f"unclear-{token}"])[0]
+    _configure_provider(user)
+    read: list[str] = []
+
+    async def parse_one(parser, source: str):
+        _complete_provider_request(parser)
+        read.append(source)
+        return _parsed(source, quantity=1, unit="cup", food=f"unknown-{token}")
+
+    monkeypatch.setattr("mealie.services.healthlabs.nutrition_worker.OpenAIParser.parse_one", parse_one)
+
+    def settle() -> HealthLabsNutritionWork:
+        for _ in range(5):
+            _run(user, provider_daily_request_limit=100)
+        user.repos.session.expire_all()
+        return user.repos.session.scalars(
+            sa.select(HealthLabsNutritionWork).where(
+                HealthLabsNutritionWork.kind == "ingredient_structure",
+                HealthLabsNutritionWork.target_id == str(ingredient.id),
+            )
+        ).one()
+
+    first = settle()
+    assert (first.state, read) == ("review_required", [f"unclear-{token}"])
+    suggestion, before = first.result["suggestion"], first.input_sha256
+
+    user.repos.ingredient_foods.create(SaveIngredientFood(group_id=user.group_id, name=f"new-{token}"))
+    again = settle()
+    assert again.input_sha256 != before  # the line was tried again
+    assert (again.state, again.result["suggestion"]) == ("review_required", suggestion)
+    assert len(read) == 1
+
+    ingredient.original_text = f"edited-{token}"
+    user.repos.session.commit()
+    settle()
+    assert read == [f"unclear-{token}", f"edited-{token}"]
+
+    # a food added later is still found, without the AI
+    food = user.repos.ingredient_foods.create(SaveIngredientFood(group_id=user.group_id, name=f"edited-{token}"))
+    for _ in range(5):
+        _run(user, provider_daily_request_limit=100)
+    user.repos.session.refresh(ingredient)
+    assert ingredient.food_id == food.id
+    assert len(read) == 2

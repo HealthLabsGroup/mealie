@@ -386,3 +386,44 @@ def test_nut_16_10_calories_are_computed_without_matching_foods(monkeypatch) -> 
 
     assert runner.main() == 0
     assert computed == [work_id]
+
+
+def test_nut_16_11_new_foods_are_marked_and_a_failing_one_is_given_up(monkeypatch) -> None:
+    stop = StopEvent()
+    good, bad = uuid4(), uuid4()
+    asked = []
+    marked = set()
+
+    @contextmanager
+    def session_context():
+        yield object()
+
+    class DietaryWorker:
+        def __init__(self, session, *, should_stop, http_client=None):
+            del session, should_stop, http_client
+
+        def food_ids(self, *, skip):
+            left = [item for item in (good, bad) if item not in marked | skip]
+            if not left:
+                stop.set()
+            return left
+
+        async def mark(self, food_id):
+            asked.append(food_id)
+            if food_id == bad:
+                raise RuntimeError("provider is down")
+            marked.add(food_id)
+            return True
+
+    async def no_pause(_seconds):
+        await asyncio.sleep(0)
+
+    monkeypatch.setattr(runner, "STOP", stop)
+    monkeypatch.setattr(runner, "get_app_settings", _settings)
+    monkeypatch.setattr(runner, "session_context", session_context)
+    monkeypatch.setattr(runner, "FoodDietaryWorker", DietaryWorker)
+    monkeypatch.setattr(runner, "_metadata_pause", no_pause)
+
+    asyncio.run(runner._dietary_loop(object()))
+
+    assert asked == [good] + [bad] * runner.DIETARY_MAX_ATTEMPTS

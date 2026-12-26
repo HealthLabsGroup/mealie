@@ -186,6 +186,8 @@ class AppSettings(AppLoggingSettings):
     HEALTHLABS_NUTRITION_RECONCILIATION_ENABLED: bool = True
     """Pause only the periodic API reconciliation callback; manual workers are unaffected."""
     HEALTHLABS_NUTRITION_CURATOR_ENABLED: bool = False
+    HEALTHLABS_NUTRITION_CURATOR_MATCHING_ENABLED: bool = True
+    """Off: the curator only computes recipe calories and never matches foods to nutrition tables."""
     HEALTHLABS_NUTRITION_CURATOR_POLL_SECONDS: Annotated[int, Field(ge=1)] = 30
     HEALTHLABS_NUTRITION_CURATOR_CONCURRENCY: Annotated[int, Field(ge=1, le=4096)] = 1
     HEALTHLABS_NUTRITION_CURATOR_MAX_CONCURRENCY: Annotated[int, Field(ge=1, le=4096)] = 1

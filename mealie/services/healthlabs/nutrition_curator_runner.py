@@ -207,7 +207,10 @@ async def _main() -> int:
     async with httpx2.AsyncClient(limits=limits, follow_redirects=True) as http_client:
         # Independent bounded consumers share process shutdown and the global
         # provider ledger. Long curator I/O never blocks metadata dispatch.
-        await asyncio.gather(_metadata_loop(http_client), _curator_loop(http_client))
+        loops = [_metadata_loop(http_client)]
+        if settings.HEALTHLABS_NUTRITION_CURATOR_MATCHING_ENABLED:
+            loops.append(_curator_loop(http_client))
+        await asyncio.gather(*loops)
     return 0
 
 

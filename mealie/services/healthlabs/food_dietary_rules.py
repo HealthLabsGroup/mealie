@@ -25,6 +25,12 @@ _PLANT_VERSION = re.compile(
     r"(?:milk|cream|cr[eè]me fra[iî]che|yogh?urt|butter|flour)\b",
     re.IGNORECASE,
 )
+_PLANT_WORD = r"(?:миндал|мигдал|конопл|овсян|вівсян|кокос|соев|соєв|рисов|кешью|фундучн|гречнев|фисташ|фісташ)\w*"
+_PLANT_VERSION_CYRILLIC = re.compile(
+    # not after "or": in "коровье или миндальное молоко" the milk belongs to the cow as well
+    rf"(?<!или )(?<!либо )(?<!або )(?<!чи )(?<!и )(?<!та )({_PLANT_WORD}(?: (?:или|либо|або|чи|и|та) {_PLANT_WORD})*) (?:молок|сливк|вершк|йогурт)\w*",
+    re.IGNORECASE,
+)
 # "vegan cheese", "gluten-free bread": the name itself takes the allergen away.
 _WITHOUT = {
     A.GLUTEN: re.compile(r"gluten[- ]free|безглютен|без глютен", re.IGNORECASE),
@@ -67,7 +73,7 @@ _MEAT = re.compile(
 
 
 def named_allergens(name: str) -> set[A]:
-    plain = _PLANT_VERSION.sub(r"\1", _LOOKALIKES.sub("", name))
+    plain = _PLANT_VERSION_CYRILLIC.sub(r"\1", _PLANT_VERSION.sub(r"\1", _LOOKALIKES.sub("", name)))
     return {
         allergen
         for allergen, rule in _RULES.items()

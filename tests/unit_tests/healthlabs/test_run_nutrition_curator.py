@@ -426,4 +426,41 @@ def test_nut_16_11_new_foods_are_marked_and_a_failing_one_is_given_up(monkeypatc
 
     asyncio.run(runner._dietary_loop(object()))
 
-    assert asked == [good] + [bad] * runner.DIETARY_MAX_ATTEMPTS
+    assert asked == [good] + [bad] * runner.MAX_ATTEMPTS
+
+
+def test_nut_16_9_the_curator_reads_each_unclear_line_once(monkeypatch) -> None:
+    stop = StopEvent()
+    lines = [1, 2]
+    asked = []
+
+    @contextmanager
+    def session_context():
+        yield object()
+
+    class LineWorker:
+        def __init__(self, session, *, should_stop, http_client=None):
+            del session, should_stop, http_client
+
+        def line_ids(self, *, skip):
+            left = [item for item in lines if item not in skip]
+            if not left:
+                stop.set()
+            return left
+
+        async def read(self, line_id):
+            asked.append(line_id)
+            return False  # the answer could not be used
+
+    async def no_pause(_seconds):
+        await asyncio.sleep(0)
+
+    monkeypatch.setattr(runner, "STOP", stop)
+    monkeypatch.setattr(runner, "get_app_settings", _settings)
+    monkeypatch.setattr(runner, "session_context", session_context)
+    monkeypatch.setattr(runner, "IngredientLineWorker", LineWorker)
+    monkeypatch.setattr(runner, "_metadata_pause", no_pause)
+
+    asyncio.run(runner._line_loop(object()))
+
+    assert asked == lines

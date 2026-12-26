@@ -185,6 +185,11 @@ def test_nut_16_8_food_added_in_the_same_moment_is_reused(unique_user_fn_scoped:
         "salt and pepper",
         "butter or margarine",
         "1 cup stock or 2 cups broth",
+        "4 servings",
+        "Serves 4",
+        "Makes 12",
+        "2 portions",
+        "For 4 people",
         "100 g flour",  # the group has no gram: 100 without a unit would be wrong
     ],
 )

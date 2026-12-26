@@ -3,15 +3,19 @@ from __future__ import annotations
 import asyncio
 import signal
 from collections import Counter
+from collections.abc import Awaitable, Callable
 from threading import Event
+from typing import Any
 from uuid import UUID
 
 import httpx2
+from sqlalchemy.orm import Session
 
 from mealie.core import root_logger
 from mealie.core.config import get_app_settings
 from mealie.db.db_setup import session_context
 from mealie.services.healthlabs.food_dietary_worker import FoodDietaryWorker
+from mealie.services.healthlabs.ingredient_line_worker import IngredientLineWorker
 from mealie.services.healthlabs.nutrition_curator_worker import NutritionCuratorReport, NutritionCuratorWorker
 from mealie.services.healthlabs.recipe_metadata_worker import RecipeMetadataReport, RecipeMetadataWorker
 from mealie.services.openai.openai import OpenAIRequestRejected
@@ -19,7 +23,7 @@ from mealie.services.openai.openai import OpenAIRequestRejected
 logger = root_logger.get_logger(__name__)
 STOP = Event()
 # ponytail: counted in memory, so a restart asks again; keep it in the database if failures become common
-DIETARY_MAX_ATTEMPTS = 3
+MAX_ATTEMPTS = 3
 
 
 def _request_stop(_signum, _frame) -> None:
@@ -165,30 +169,62 @@ async def _metadata_loop(http_client: httpx2.AsyncClient) -> None:
             await _metadata_pause(poll)
 
 
-async def _dietary_loop(http_client: httpx2.AsyncClient) -> None:
-    """Mark new foods with allergens and diets, one at a time."""
+async def _once_loop(
+    pending: Callable[[Session, set], list], work: Callable[[Session, Any], Awaitable[bool]], done: str
+) -> None:
+    """Ask the AI about one thing at a time. A thing that keeps failing is given up."""
     poll = get_app_settings().HEALTHLABS_NUTRITION_CURATOR_POLL_SECONDS
-    attempts: Counter[UUID] = Counter()
+    attempts: Counter = Counter()
     while not STOP.is_set():
         try:
-            given_up = {food_id for food_id, count in attempts.items() if count >= DIETARY_MAX_ATTEMPTS}
+            given_up = {key for key, count in attempts.items() if count >= MAX_ATTEMPTS}
             with session_context() as session:
-                food_ids = FoodDietaryWorker(session, should_stop=STOP.is_set).food_ids(skip=given_up)
-            for food_id in food_ids:
+                keys = pending(session, given_up)
+            for key in keys:
                 if STOP.is_set():
                     return
-                attempts[food_id] += 1
+                attempts[key] += 1
                 with session_context() as session:
-                    worker = FoodDietaryWorker(session, http_client=http_client, should_stop=STOP.is_set)
-                    if await worker.mark(food_id):
-                        logger.info("Food marked with allergens and diets food_id=%s", food_id)
+                    if await work(session, key):
+                        logger.info("%s id=%s", done, key)
         except OpenAIRequestRejected:
-            # The daily limit is spent: not the food's fault, it waits.
-            attempts.subtract([food_id])
-            logger.info("Marking foods waits for the daily limit")
+            # The daily limit is spent: not the thing's fault, it waits.
+            attempts.subtract([key])
+            logger.info("Waiting for the daily limit")
         except Exception as exc:
-            logger.error("Food marking failed error_type=%s", type(exc).__name__)
+            logger.error("AI task failed task=%s error_type=%s", done, type(exc).__name__)
         await _metadata_pause(poll)
+
+
+async def _dietary_loop(http_client: httpx2.AsyncClient) -> None:
+    """Mark new foods with allergens and diets."""
+
+    def worker(session: Session) -> FoodDietaryWorker:
+        return FoodDietaryWorker(session, http_client=http_client, should_stop=STOP.is_set)
+
+    await _once_loop(
+        lambda session, skip: worker(session).food_ids(skip=skip),
+        lambda session, food_id: worker(session).mark(food_id),
+        "Food marked with allergens and diets",
+    )
+
+
+async def _line_loop(http_client: httpx2.AsyncClient) -> None:
+    """Link the lines that the rules left as text."""
+
+    def worker(session: Session) -> IngredientLineWorker:
+        return IngredientLineWorker(session, http_client=http_client, should_stop=STOP.is_set)
+
+    # ponytail: an answer that could not be used is stored only for lines in the rules' queue; a restart
+    # reads the few others once more
+    answered: set[int] = set()
+
+    async def read(session: Session, line_id: int) -> bool:
+        done = await worker(session).read(line_id)
+        answered.add(line_id)
+        return done
+
+    await _once_loop(lambda session, skip: worker(session).line_ids(skip=skip | answered), read, "Ingredient line read")
 
 
 async def _curator_loop(http_client: httpx2.AsyncClient) -> None:
@@ -241,7 +277,7 @@ async def _main() -> int:
     async with httpx2.AsyncClient(limits=limits, follow_redirects=True) as http_client:
         # Independent bounded consumers share process shutdown and the global
         # provider ledger. Long curator I/O never blocks metadata dispatch.
-        loops = [_metadata_loop(http_client), _dietary_loop(http_client)]
+        loops = [_metadata_loop(http_client), _dietary_loop(http_client), _line_loop(http_client)]
         if settings.HEALTHLABS_NUTRITION_CURATOR_MATCHING_ENABLED:
             loops.append(_curator_loop(http_client))
         await asyncio.gather(*loops)

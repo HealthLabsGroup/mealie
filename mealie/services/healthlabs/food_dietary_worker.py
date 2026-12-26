@@ -4,34 +4,27 @@ from __future__ import annotations
 
 import json
 from collections.abc import Callable
-from typing import Literal, Self
+from typing import Literal
 from uuid import UUID
 
 import sqlalchemy as sa
 from httpx2 import AsyncClient
-from pydantic import ConfigDict, create_model
+from pydantic import create_model
 from sqlalchemy.orm import Session
 
-from mealie.core.config import get_app_settings
 from mealie.db.models.group.ai_providers import AIProvider, AIProviderSettings
 from mealie.db.models.healthlabs import HealthLabsFoodDietary
 from mealie.db.models.recipe import IngredientFoodModel, RecipeIngredientModel
-from mealie.repos.repository_factory import AllRepositories
 from mealie.schema.healthlabs.dietary import (
     HealthLabsAllergen,
     HealthLabsDiet,
     HealthLabsDietaryStatus,
     HealthLabsFoodDietaryWrite,
 )
-from mealie.schema.openai._base import OpenAIBase
 from mealie.services.healthlabs.food_dietary_rules import broken_diets, named_allergens
 from mealie.services.healthlabs.food_dietary_service import FoodDietaryService
-from mealie.services.healthlabs.nutrition_provider_budget import NutritionProviderBudget
-from mealie.services.healthlabs.nutrition_provider_resolution import (
-    CuratorProviderResolver,
-    resolve_default_provider,
-)
-from mealie.services.openai import OpenAIService
+from mealie.services.healthlabs.nutrition_provider_resolution import CuratorProviderResolver, resolve_default_provider
+from mealie.services.healthlabs.strict_ai import StrictAI, StrictAnswer
 
 MAX_OUTPUT_TOKENS = 1024
 EXAMPLE_LINES = 3
@@ -39,20 +32,13 @@ EXAMPLE_LINES = 3
 Status = Literal["contains", "doesnt_contain", "depends_on_product", "couldnt_check"]
 
 
-class _Strict(OpenAIBase):
-    model_config = ConfigDict(extra="forbid")
-
-    @classmethod
-    def _process_response(cls, response: str) -> Self:
-        # The shared base logs invalid raw responses; a wrong answer is only counted here.
-        return cls.model_validate_json(response)
+_Allergens = create_model(
+    "_Allergens", __base__=StrictAnswer, **{key.value: (Status, ...) for key in HealthLabsAllergen}
+)  # type: ignore[call-overload]
+_Diets = create_model("_Diets", __base__=StrictAnswer, **{key.value: (Status, ...) for key in HealthLabsDiet})  # type: ignore[call-overload]
 
 
-_Allergens = create_model("_Allergens", __base__=_Strict, **{key.value: (Status, ...) for key in HealthLabsAllergen})  # type: ignore[call-overload]
-_Diets = create_model("_Diets", __base__=_Strict, **{key.value: (Status, ...) for key in HealthLabsDiet})  # type: ignore[call-overload]
-
-
-class FoodDietaryAnswer(_Strict):
+class FoodDietaryAnswer(StrictAnswer):
     allergens: _Allergens  # type: ignore[valid-type]
     diets: _Diets  # type: ignore[valid-type]
 
@@ -91,9 +77,8 @@ class FoodDietaryWorker:
     ) -> None:
         self.session = session
         self.provider_resolver = provider_resolver
-        self.http_client = http_client
         self.should_stop = should_stop
-        self.budget = NutritionProviderBudget.from_settings(session, get_app_settings())
+        self.ai = StrictAI(session, http_client=http_client, should_stop=should_stop)
 
     @staticmethod
     def _unmarked() -> sa.ColumnElement[bool]:
@@ -101,7 +86,7 @@ class FoodDietaryWorker:
 
     def food_ids(self, *, limit: int = 20, skip: set[UUID] | frozenset[UUID] = frozenset()) -> list[UUID]:
         """Foods in recipes that nobody has marked, in groups that have an AI provider."""
-        if self.should_stop() or not self.budget.enabled:
+        if self.should_stop() or not self.ai.budget.enabled:
             return []
         query = (
             sa.select(IngredientFoodModel.id)
@@ -145,34 +130,14 @@ class FoodDietaryWorker:
             .limit(EXAMPLE_LINES)
         ).all()
         message = json.dumps({"food": name[:200], "recipe_lines": [line[:200] for line in lines]}, ensure_ascii=False)
-        reservation = None
-
-        def reserve(input_tokens: int, output_tokens: int) -> bool:
-            nonlocal reservation
-            if self.should_stop() or not self.budget.enabled:
-                return False
-            reservation = self.budget.reserve(input_tokens, output_tokens)
-            return reservation is not None
-
-        usage: dict[str, int] = {}
-        repos = AllRepositories(self.session, group_id=group_id, household_id=None)
-        service = OpenAIService(repos, http_client=self.http_client, sdk_max_retries=0)
-        transport = provider.transport()
-        self.session.commit()
-        try:
-            return await service.get_response(
-                PROMPT,
-                message,
-                response_schema=FoodDietaryAnswer,
-                provider=transport,
-                max_completion_tokens=MAX_OUTPUT_TOKENS,
-                request_guard=reserve,
-                usage_callback=usage.update,
-                disable_reasoning=True,
-            )
-        finally:
-            if reservation is not None and usage:
-                self.budget.record(reservation, usage)
+        return await self.ai.ask(
+            PROMPT,
+            message,
+            FoodDietaryAnswer,
+            group_id=group_id,
+            provider=provider,
+            max_output_tokens=MAX_OUTPUT_TOKENS,
+        )
 
     @staticmethod
     def _checked(food_id: UUID, name: str, answer: FoodDietaryAnswer, model: str) -> HealthLabsFoodDietaryWrite:

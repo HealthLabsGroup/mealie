@@ -31,6 +31,8 @@ MIN_CONFIDENCE = 0.8
 MIN_NEW_FOOD_CONFIDENCE = 0.95
 # The parser reads English only: in other languages it takes headings for foods.
 NEW_FOOD_NAME = re.compile(r"[a-zà-öø-ÿ]+(?:[ '’-][a-zà-öø-ÿ]+){0,4}")
+# "4 servings", "Makes 12", "For 4 people": the parser takes the word next to the number for a food
+SERVINGS = re.compile(r"serv(?:es?|ings?)|makes|portions?|people|persons?|yields?", re.IGNORECASE)
 # "1 cup stock or 2 cups broth": the parsers put the other food into the note
 OTHER_FOOD_NOTE = re.compile(r"(?:or|and)\b", re.IGNORECASE)
 # A line that offers a choice or adds something names more than one food. Linking the first one
@@ -219,6 +221,8 @@ class IngredientStructureService:
         if known := known_foods().get(IngredientFoodModel.normalize(name)):
             name, plural_name = known
         elif not has_quantity or confidence < MIN_NEW_FOOD_CONFIDENCE or not NEW_FOOD_NAME.fullmatch(name):
+            return None
+        elif SERVINGS.fullmatch(name):
             return None
 
         food = self._create_food(name, plural_name)

@@ -341,3 +341,25 @@ def test_nut_16_8_backfill_dry_run_adds_nothing(unique_user_fn_scoped: TestUser)
     user.repos.session.expire_all()
     assert _food_names(user) == ["gorbleflax"]
     assert len({row.food_id for row in lines}) == 1 and lines[0].food_id is not None
+
+
+@pytest.mark.parametrize(
+    ("text", "linked"),
+    [
+        ("300 g prawns or mussels", False),
+        ("300 g prawns and mussels", False),
+        ("300 g prawns/mussels", False),
+        ("300 g prawns & mussels", False),
+        ("300 г креветок или мидий", False),
+        ("1/2 kg of the prawns", True),
+        ("300 g prawns, peeled", True),
+    ],
+)
+def test_nut_16_8_ai_does_not_hide_a_second_food(unique_user_fn_scoped: TestUser, text: str, linked: bool) -> None:
+    user = unique_user_fn_scoped
+    gram, prawns = _unit(user, "gram"), _food(user, "prawns")
+    line = RecipeIngredient(original_text=text, quantity=None)
+    answer = RecipeIngredient(quantity=300, unit=gram, food=prawns, note="")  # the AI says nothing of the mussels
+
+    assert _service(user).apply_provider(line, answer) is linked
+    assert (line.food is not None) is linked

@@ -1649,7 +1649,7 @@ def test_runtime_reconciliation_parser_transport_and_suggestion_audit(unique_use
 def test_nut_16_9_an_unclear_line_is_read_by_the_ai_once(unique_user_fn_scoped: TestUser, monkeypatch) -> None:
     user = unique_user_fn_scoped
     token = uuid4().hex
-    user.repos.ingredient_units.create(SaveIngredientUnit(group_id=user.group_id, name="cup"))
+    user.repos.ingredient_units.create(IngredientUnitSave(group_id=user.group_id, name="cup"))
     ingredient = _recipe_ingredients(user, [f"unclear-{token}"])[0]
     _configure_provider(user)
     read: list[str] = []
@@ -1676,7 +1676,7 @@ def test_nut_16_9_an_unclear_line_is_read_by_the_ai_once(unique_user_fn_scoped: 
     assert (first.state, read) == ("review_required", [f"unclear-{token}"])
     suggestion, before = first.result["suggestion"], first.input_sha256
 
-    user.repos.ingredient_foods.create(SaveIngredientFood(group_id=user.group_id, name=f"new-{token}"))
+    user.repos.ingredient_foods.create(IngredientFoodSave(group_id=user.group_id, name=f"new-{token}"))
     again = settle()
     assert again.input_sha256 != before  # the line was tried again
     assert (again.state, again.result["suggestion"]) == ("review_required", suggestion)
@@ -1688,7 +1688,7 @@ def test_nut_16_9_an_unclear_line_is_read_by_the_ai_once(unique_user_fn_scoped: 
     assert read == [f"unclear-{token}", f"edited-{token}"]
 
     # a food added later is still found, without the AI
-    food = user.repos.ingredient_foods.create(SaveIngredientFood(group_id=user.group_id, name=f"edited-{token}"))
+    food = user.repos.ingredient_foods.create(IngredientFoodSave(group_id=user.group_id, name=f"edited-{token}"))
     for _ in range(5):
         _run(user, provider_daily_request_limit=100)
     user.repos.session.refresh(ingredient)

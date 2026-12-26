@@ -8,6 +8,7 @@ from uuid import uuid4
 
 from mealie.services.healthlabs import nutrition_curator_runner as runner
 from mealie.services.healthlabs.nutrition_curator_worker import NutritionCuratorReport
+from mealie.services.healthlabs.recipe_metadata_worker import RecipeMetadataReport
 
 
 class StopEvent:
@@ -30,6 +31,7 @@ class StopEvent:
 def _settings():
     return SimpleNamespace(
         HEALTHLABS_NUTRITION_CURATOR_ENABLED=True,
+        HEALTHLABS_NUTRITION_CURATOR_MATCHING_ENABLED=True,
         HEALTHLABS_NUTRITION_CURATOR_POLL_SECONDS=30,
         HEALTHLABS_NUTRITION_CURATOR_CONCURRENCY=2,
         HEALTHLABS_NUTRITION_CURATOR_MAX_CONCURRENCY=4,
@@ -350,3 +352,40 @@ def test_metadata_cancellation_closes_every_session_and_client(monkeypatch):
     monkeypatch.setattr(runner, "get_app_settings", _settings)
     asyncio.run(run())
     assert len(sessions) == 2 and closed == sessions
+
+
+def test_nut_16_10_calories_are_computed_without_matching_foods(monkeypatch) -> None:
+    stop = StopEvent()
+    computed = []
+    work_id = uuid4()
+
+    @contextmanager
+    def session_context():
+        yield object()
+
+    class MetadataWorker:
+        def __init__(self, session, *, should_stop, http_client=None):
+            del session, should_stop, http_client
+
+        def work_ids(self, **kwargs):
+            return [work_id]
+
+        async def run_work(self, item):
+            computed.append(item)
+            stop.set()
+            return RecipeMetadataReport(claimed=1, ready=1)
+
+    def no_matching(*_args, **_kwargs):
+        raise AssertionError("foods must not be matched")
+
+    settings = _settings()
+    settings.HEALTHLABS_NUTRITION_CURATOR_MATCHING_ENABLED = False
+    monkeypatch.setattr(runner, "STOP", stop)
+    monkeypatch.setattr(runner, "get_app_settings", lambda: settings)
+    monkeypatch.setattr(runner, "session_context", session_context)
+    monkeypatch.setattr(runner, "RecipeMetadataWorker", MetadataWorker)
+    monkeypatch.setattr(runner, "NutritionCuratorWorker", no_matching)
+    monkeypatch.setattr(signal, "signal", lambda *_args: None)
+
+    assert runner.main() == 0
+    assert computed == [work_id]

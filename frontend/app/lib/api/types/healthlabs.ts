@@ -15,6 +15,7 @@ export type HealthLabsCapability =
   | "catalogue:read"
   | "catalogue:write"
   | "nutrition:write";
+export type HealthLabsDietaryStatus = "contains" | "doesnt_contain" | "depends_on_product" | "couldnt_check";
 export type HealthLabsNutritionStatus = "matched" | "review_required" | "unknown";
 export type UserType = "human" | "agent";
 export type HealthLabsRecipeScope = "personal" | "catalogue";
@@ -49,6 +50,14 @@ export interface HealthLabsCapabilityGrantOut {
   grantedAt: string;
   revokedAt?: string | null;
 }
+export interface HealthLabsDietary {
+  allergens: {
+    [k: string]: HealthLabsDietaryStatus;
+  };
+  diets: {
+    [k: string]: HealthLabsDietaryStatus;
+  };
+}
 export interface HealthLabsDraftIngredient {
   referenceId?: string;
   quantity?: number | null;
@@ -78,6 +87,27 @@ export interface HealthLabsIngredientConfidence {
   unit?: number | null;
   food?: number | null;
   comment?: number | null;
+}
+export interface HealthLabsFoodDietaryOut {
+  allergens: {
+    [k: string]: HealthLabsDietaryStatus;
+  };
+  diets: {
+    [k: string]: HealthLabsDietaryStatus;
+  };
+  source: string;
+  checkedAt: string;
+}
+export interface HealthLabsFoodDietaryWrite {
+  foodId: string;
+  allergens: {
+    [k: string]: HealthLabsDietaryStatus;
+  };
+  diets: {
+    [k: string]: HealthLabsDietaryStatus;
+  };
+  source: string;
+  checkedAt?: string | null;
 }
 export interface HealthLabsFoodMatchOut {
   id?: string | null;
@@ -155,6 +185,7 @@ export interface HealthLabsFoodNutritionOut {
   description?: string | null;
   status: HealthLabsNutritionStatus;
   nutrition?: HealthLabsFoodMatchOut | null;
+  dietary?: HealthLabsFoodDietaryOut | null;
 }
 export interface HealthLabsFoodNutritionPage {
   items: HealthLabsFoodNutritionOut[];
@@ -166,6 +197,7 @@ export interface HealthLabsFoodOut {
   pluralName?: string | null;
   description?: string;
   nutrition?: HealthLabsFoodMatchOut | null;
+  dietary?: HealthLabsFoodDietaryOut | null;
 }
 export interface HealthLabsFoodPortionCreate {
   description: string;
@@ -236,6 +268,7 @@ export interface HealthLabsIngredientOut {
   originalText?: string | null;
   title?: string | null;
   nutrition?: HealthLabsIngredientNutrition | null;
+  dietary?: HealthLabsFoodDietaryOut | null;
 }
 export interface HealthLabsUnitOut {
   id: string;
@@ -462,6 +495,7 @@ export interface HealthLabsRecipeOut {
   calculatedNutrition?: HealthLabsRecipeNutrition | null;
   nutritionMetadata?: RecipeNutritionMetadata | null;
   metadata?: RecipeGeneralMetadata | null;
+  dietary?: HealthLabsDietary | null;
 }
 export interface RecipeNutritionMetadata {
   schemaVersion?: 1;

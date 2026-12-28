@@ -11,6 +11,7 @@ from sqlalchemy.orm import Mapped, mapped_column, validates
 from mealie.db.models._model_base import BaseMixins, SqlAlchemyBase
 from mealie.db.models._model_utils.datetime import NaiveDateTime, get_utc_now
 from mealie.db.models._model_utils.guid import GUID
+from mealie.db.models.recipe.ingredient import IngredientFoodModel
 from mealie.db.models.recipe.recipe import RecipeModel
 
 
@@ -238,6 +239,43 @@ class HealthLabsFoodMatch(SqlAlchemyBase, BaseMixins):
         index=True,
     )
     reviewed_at: Mapped[datetime | None] = mapped_column(NaiveDateTime, nullable=True)
+
+
+class HealthLabsFoodDietary(SqlAlchemyBase, BaseMixins):
+    """Allergens and diets of a food. A food without a row was never checked."""
+
+    __tablename__ = "healthlabs_food_dietary"
+
+    id: Mapped[GUID] = mapped_column(GUID, primary_key=True, default=GUID.generate)
+    ingredient_food_id: Mapped[GUID] = mapped_column(
+        GUID,
+        ForeignKey("ingredient_foods.id", ondelete="CASCADE"),
+        nullable=False,
+        unique=True,
+        index=True,
+    )
+    allergens: Mapped[dict[str, str]] = mapped_column(sa.JSON, nullable=False)
+    diets: Mapped[dict[str, str]] = mapped_column(sa.JSON, nullable=False)
+    source: Mapped[str] = mapped_column(String(64), nullable=False)
+    checked_at: Mapped[datetime] = mapped_column(NaiveDateTime, nullable=False)
+
+
+@event.listens_for(IngredientFoodModel, "after_update")
+def drop_dietary_of_renamed_food(_mapper: Any, connection: Any, target: IngredientFoodModel) -> None:
+    """The marks describe the old name, whoever gave them, so a renamed food is unchecked again.
+
+    After the update, not before: the row is locked then, so marks written meanwhile for the old name go too.
+    """
+    history = sa.inspect(target).attrs.name.history
+    if not history.has_changes():
+        return
+    # Another case or spacing is still the same name. An old name that was not loaded counts as another one.
+    old, new = (
+        [" ".join((name or "").split()).casefold() for name in names] for names in (history.deleted, history.added)
+    )
+    if old != new:
+        dietary = HealthLabsFoodDietary.__table__
+        connection.execute(sa.delete(dietary).where(dietary.c.ingredient_food_id == target.id))
 
 
 class HealthLabsFoodMatchSuppression(SqlAlchemyBase, BaseMixins):

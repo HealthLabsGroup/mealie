@@ -9,6 +9,7 @@ from uuid import UUID, uuid4
 from pydantic import UUID4, Field, field_validator
 
 from mealie.schema._mealie import MealieModel
+from mealie.schema.healthlabs.dietary import HealthLabsDietary, HealthLabsFoodDietaryOut
 from mealie.schema.healthlabs.nutrition import (
     HealthLabsFoodMatchOut,
     HealthLabsIngredientNutrition,
@@ -32,6 +33,7 @@ class HealthLabsFoodIn(MealieModel):
 class HealthLabsFoodOut(HealthLabsFoodIn):
     id: UUID4
     nutrition: HealthLabsFoodMatchOut | None = None
+    dietary: HealthLabsFoodDietaryOut | None = None
 
 
 class HealthLabsUnitIn(MealieModel):
@@ -65,6 +67,7 @@ class HealthLabsIngredientOut(MealieModel):
     original_text: str | None = None
     title: str | None = None
     nutrition: HealthLabsIngredientNutrition | None = None
+    dietary: HealthLabsFoodDietaryOut | None = None
 
 
 class HealthLabsIngredientConfidence(MealieModel):
@@ -139,6 +142,7 @@ class HealthLabsRecipeOut(MealieModel):
     calculated_nutrition: HealthLabsRecipeNutrition | None = None
     nutrition_metadata: RecipeNutritionMetadata | None = None
     metadata: RecipeGeneralMetadata | None = None
+    dietary: HealthLabsDietary | None = None
 
 
 class HealthLabsRecipePage(MealieModel):

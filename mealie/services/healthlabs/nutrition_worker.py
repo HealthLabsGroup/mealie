@@ -5,6 +5,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime, time, timedelta
 from decimal import Decimal
+from hashlib import sha256
 from uuid import UUID
 
 import sqlalchemy as sa
@@ -91,6 +92,7 @@ class NutritionReconciliationWorker:
         self.group_id = group_id
         self.should_stop = should_stop
         self.provider_exhausted = False
+        self._structure_services: dict[UUID, tuple[str, IngredientStructureService]] = {}
         self._fixed_now = now
         self.now = now or get_utc_now()
         self.fingerprints = NutritionFingerprintService(
@@ -135,8 +137,10 @@ class NutritionReconciliationWorker:
                     review_required += 1
             except Exception as exc:
                 self.session.rollback()
-                terminal = self._record_failure(work_id, exc)
-                failed += int(terminal)
+                self._structure_services.clear()  # may hold a food that was just rolled back
+                state = self._record_failure(work_id, exc)
+                failed += int(state == "failed")
+                review_required += int(state == "review_required")
 
         return NutritionWorkerReport(
             discovered=discovered,
@@ -380,9 +384,20 @@ class NutritionReconciliationWorker:
         work.next_attempt_at = self.now
         work.lease_expires_at = None
         work.provider_requested_at = None
-        work.result = None
+        # What the provider said about a line outlives a change of the food list: see _already_read.
+        if not (kind == "ingredient_structure" and (work.result or {}).get("lineSha256")):
+            work.result = None
         work.last_error = None
         return 1
+
+    @staticmethod
+    def _line_sha256(ingredient: RecipeIngredientModel) -> str:
+        source = (ingredient.original_text or "").strip() or (ingredient.note or "").strip()
+        return sha256(source.encode()).hexdigest()
+
+    def _already_read(self, work: HealthLabsNutritionWork, ingredient: RecipeIngredientModel) -> bool:
+        """The provider read this very text and gave no usable answer, so do not pay for it again."""
+        return (work.result or {}).get("lineSha256") == self._line_sha256(ingredient)
 
     def _due_work_ids(self) -> list[UUID]:
         due = sa.and_(
@@ -458,11 +473,14 @@ class NutritionReconciliationWorker:
             original_text=ingredient.original_text,
             title=ingredient.title,
         )
-        service = IngredientStructureService(self.session, work.group_id, get_locale_provider())
+        service = self._structure_service(work.group_id)
         if service.structure(value):
             self._apply_ingredient(ingredient, value)
             work.state = "completed"
             work.result = None
+            return
+        if self._already_read(work, ingredient):
+            work.state = "review_required"
             return
         if not self.provider_enabled or self.deterministic_only:
             work.state = "review_required"
@@ -513,7 +531,7 @@ class NutritionReconciliationWorker:
             self._requeue_ingredient(work, ingredient, current_fingerprint)
             return
         service = IngredientStructureService(self.session, work.group_id, get_locale_provider())
-        if service.apply_exact(value, parsed.ingredient):
+        if service.apply_provider(value, parsed.ingredient):
             expected = (ingredient.original_text, ingredient.quantity, ingredient.note, ingredient.title)
             if self._apply_provider_ingredient(ingredient, value, expected):
                 work.state = "completed"
@@ -527,6 +545,7 @@ class NutritionReconciliationWorker:
         work.state = "review_required"
         work.result = {
             "reason": "ingredient_suggestion",
+            "lineSha256": self._line_sha256(ingredient),
             "suggestion": {
                 "quantity": suggestion.quantity,
                 "unit": suggestion.unit.name if suggestion.unit is not None else None,
@@ -538,13 +557,25 @@ class NutritionReconciliationWorker:
         if self.provider_resolver is not None:
             work.result = {**work.result, "executionProvider": provider.identity_context()}
 
+    def _structure_service(self, group_id: UUID) -> IngredientStructureService:
+        """The food list is slow to read, so it is kept for the next line until somebody changes it."""
+        # A new instance, because self.fingerprints remembers the revision of the start.
+        revision = NutritionFingerprintService(
+            self.session, country=self.country, provider_enabled=self.provider_enabled
+        ).catalogue_revision(group_id)
+        kept = self._structure_services.get(group_id)
+        if kept is not None and kept[0] == revision:
+            return kept[1]
+        service = IngredientStructureService(self.session, group_id, get_locale_provider())
+        self._structure_services[group_id] = (revision, service)
+        return service
+
     @staticmethod
     def _apply_ingredient(ingredient: RecipeIngredientModel, value: RecipeIngredient) -> None:
         assert isinstance(value.food, IngredientFoodOut) and value.food.id is not None
-        assert isinstance(value.unit, IngredientUnitOut) and value.unit.id is not None
         ingredient.quantity = value.quantity
         ingredient.food_id = value.food.id
-        ingredient.unit_id = value.unit.id
+        ingredient.unit_id = value.unit.id if isinstance(value.unit, IngredientUnitOut) else None
         ingredient.note = value.note
         ingredient.original_text = value.original_text
 
@@ -758,22 +789,26 @@ class NutritionReconciliationWorker:
                 "quantity": ingredient.quantity,
             }
 
-    def _record_failure(self, work_id: UUID, exc: Exception) -> bool:
+    def _record_failure(self, work_id: UUID, exc: Exception) -> str | None:
+        """The state that the work is left in."""
         work = self.session.get(HealthLabsNutritionWork, work_id)
         if work is None:
-            return False
+            return None
         work.attempt_count += 1
         work.lease_expires_at = None
         work.last_error = type(exc).__name__[:255]
-        if work.attempt_count >= 3:
+        if work.attempt_count >= 3 and work.kind == "ingredient_structure":
+            # The line is still readable text; a person can link it without the provider.
+            work.state = "review_required"
+            work.result = {"reason": "attempts_exhausted"}
+        elif work.attempt_count >= 3:
             work.state = "failed"
-            terminal = True
         else:
             work.state = "pending"
             work.next_attempt_at = self._current_time() + RETRY_DELAYS[work.attempt_count - 1]
-            terminal = False
+        state = work.state
         self.session.commit()
-        return terminal
+        return state
 
     def _delete_stale_work(self) -> None:
         active_lease = sa.and_(

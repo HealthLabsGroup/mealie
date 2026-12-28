@@ -95,18 +95,66 @@ running recipe service after the group food and unit catalogues exist. The same
 path is used by the Mealie UI, imports, and the HealthLabs API.
 
 For rows saved before this behavior existed, the first command below is a dry
-run; review its aggregate counts before applying the same exact-only pass:
+run; review its aggregate counts, including `foods_created`, before applying the
+same pass:
 
 ```sh
 uv run python scripts/healthlabs/backfill-ingredient-structure.py
 uv run python scripts/healthlabs/backfill-ingredient-structure.py --apply
 ```
 
-Runtime structuring and the legacy backfill write only when a positive quantity,
-unit, and food all resolve to unique existing Mealie records. They preserve the
-source text, reject fuzzy and ambiguous names, and never create foods, units,
-nutrient values, or gram conversions. Existing mass metadata and source-backed
-food portions remain the only conversion inputs.
+Lines are read locally with Mealie's NLP parser; no AI provider is needed. A line
+links to a food without a unit ("5 large eggs") and without a quantity ("salt, to
+taste"). The source text is always kept in `original_text`. Names are compared
+exactly, including plurals and aliases, never by similarity.
+
+A food that the group lacks is added once and shared by later lines. It must be on
+Mealie's own English food list, or be parsed with a quantity, a plain name, and
+high confidence. A line stays text with work state `review_required` when
+confidence is low, the name fits several foods, it offers two foods ("butter or
+margarine"), or its unit is not in the group's unit list ("4 slices bread" without
+a unit "slice"). Adding the missing unit, food, or alias makes the line eligible
+again. Structuring never creates units, nutrient values, or gram conversions;
+existing mass metadata and source-backed portions remain the only conversion inputs.
+
+Raise `INGREDIENT_PARSER_VERSION` when line reading changes: it is part of the work
+fingerprint, so parked and failed lines are read again.
+
+## Allergens and diets
+
+`healthlabs_food_dietary` holds one row per checked food, independent of a nutrient
+match. `FoodDietaryService.upsert_many(group_id, items)` writes rows in bulk. The API
+returns them as `dietary` on foods, ingredients, and combined on recipes. Status
+values are `contains`, `doesnt_contain`, `depends_on_product`, and `couldnt_check`;
+for a diet, `contains` means the food contains something that the diet leaves out.
+
+A food without a row was never checked: its `dietary` is null, and every recipe that
+uses it reads `couldnt_check` unless another ingredient `contains` the allergen. A
+line that is only text counts the same way. None of these ever reads as
+`doesnt_contain`.
+
+A line that names an allergen, meat, or another food that has or may have an allergen
+beside its own food ("1 egg, beaten in milk") is not linked by the rules; it stays text
+for review. So does a line that names a food nobody has checked, or a name that several
+foods share. The note that a person wrote beside the line is read too. What a food is
+used for ("1 lime, for the yoghurt") and a bare word for a form or a cut ("seeds
+removed", "cut into chips", "oil from the jar") do not hold a line back. When the curator
+marks a food, lines for review that name it are tried again by the free rules.
+
+A line that is linked anyway, for example by a person, is checked whenever the recipe is
+read: by its text and by the marks of the other foods of the group that it names. When no
+ingredient of the recipe has or may have the allergen, the recipe reads `couldnt_check`
+for it. Here another food counts only for what it `contains`, while a new line is also
+held for what the other food may contain: "1 cup oats, plus pesto" with a pesto that only
+may contain milk stays text when it is new, and an already linked one reads as before.
+Another food without marks is not seen when a recipe is read.
+
+Marks belong to the name of the food. A new name (more than another case or spacing)
+drops them, also marks given by a person, and the curator marks the food again. When
+two foods are merged, a `doesnt_contain` of the target becomes `depends_on_product`
+where the merged food had `contains` or `depends_on_product`.
+
+## Continuous reconciliation
 
 The running service performs the same deterministic checks every five minutes.
 A unique normalized-name or curated-alias result from the requested country or
@@ -121,7 +169,8 @@ nutrient values, or grams. Low confidence, a narrow winner margin, incompatible
 country/preparation, missing candidates, stale data, or an invalid provider
 selection records immutable `insufficient_evidence` and performs no write.
 Malformed or schema-invalid provider output instead follows the 5/30-minute
-provider-failure retry policy and can become `failed` on attempt three.
+provider-failure retry policy and can become `failed` on attempt three. In the
+reconciliation worker, an ingredient line becomes `review_required` instead.
 Accepted source matches use the ordinary reviewed-match contract with Apple as
 the `user_type=agent` reviewer; source releases and existing authoritative
 portions remain the source of all nutrition values and conversions.

@@ -2,12 +2,17 @@ from __future__ import annotations
 
 import asyncio
 import signal
+from collections.abc import Callable
 from contextlib import contextmanager
 from types import SimpleNamespace
 from uuid import uuid4
 
+import pytest
+
 from mealie.services.healthlabs import nutrition_curator_runner as runner
 from mealie.services.healthlabs.nutrition_curator_worker import NutritionCuratorReport
+from mealie.services.healthlabs.recipe_metadata_worker import RecipeMetadataReport
+from mealie.services.openai.openai import OpenAIRequestRejected
 
 
 class StopEvent:
@@ -30,6 +35,7 @@ class StopEvent:
 def _settings():
     return SimpleNamespace(
         HEALTHLABS_NUTRITION_CURATOR_ENABLED=True,
+        HEALTHLABS_NUTRITION_CURATOR_MATCHING_ENABLED=True,
         HEALTHLABS_NUTRITION_CURATOR_POLL_SECONDS=30,
         HEALTHLABS_NUTRITION_CURATOR_CONCURRENCY=2,
         HEALTHLABS_NUTRITION_CURATOR_MAX_CONCURRENCY=4,
@@ -350,3 +356,195 @@ def test_metadata_cancellation_closes_every_session_and_client(monkeypatch):
     monkeypatch.setattr(runner, "get_app_settings", _settings)
     asyncio.run(run())
     assert len(sessions) == 2 and closed == sessions
+
+
+def test_nut_16_10_calories_are_computed_without_matching_foods(monkeypatch) -> None:
+    stop = StopEvent()
+    computed = []
+    work_id = uuid4()
+
+    @contextmanager
+    def session_context():
+        yield object()
+
+    class MetadataWorker:
+        def __init__(self, session, *, should_stop, http_client=None):
+            del session, should_stop, http_client
+
+        def work_ids(self, **kwargs):
+            return [work_id]
+
+        async def run_work(self, item):
+            computed.append(item)
+            stop.set()
+            return RecipeMetadataReport(claimed=1, ready=1)
+
+    def no_matching(*_args, **_kwargs):
+        raise AssertionError("foods must not be matched")
+
+    settings = _settings()
+    settings.HEALTHLABS_NUTRITION_CURATOR_MATCHING_ENABLED = False
+    monkeypatch.setattr(runner, "STOP", stop)
+    monkeypatch.setattr(runner, "get_app_settings", lambda: settings)
+    monkeypatch.setattr(runner, "session_context", session_context)
+    monkeypatch.setattr(runner, "RecipeMetadataWorker", MetadataWorker)
+    monkeypatch.setattr(runner, "NutritionCuratorWorker", no_matching)
+    monkeypatch.setattr(signal, "signal", lambda *_args: None)
+
+    assert runner.main() == 0
+    assert computed == [work_id]
+
+
+def test_nut_16_11_new_foods_are_marked_and_a_failing_one_is_given_up(monkeypatch) -> None:
+    stop = StopEvent()
+    good, bad = uuid4(), uuid4()
+    asked = []
+    marked = set()
+
+    @contextmanager
+    def session_context():
+        yield object()
+
+    class DietaryWorker:
+        def __init__(self, session, *, should_stop, http_client=None):
+            del session, should_stop, http_client
+
+        def food_ids(self, *, skip):
+            left = [item for item in (good, bad) if item not in marked | skip]
+            if not left:
+                stop.set()
+            return left
+
+        async def mark(self, food_id):
+            asked.append(food_id)
+            if food_id == bad:
+                raise RuntimeError("provider is down")
+            marked.add(food_id)
+            return True
+
+    async def no_pause(_seconds):
+        await asyncio.sleep(0)
+
+    monkeypatch.setattr(runner, "STOP", stop)
+    monkeypatch.setattr(runner, "get_app_settings", _settings)
+    monkeypatch.setattr(runner, "session_context", session_context)
+    monkeypatch.setattr(runner, "FoodDietaryWorker", DietaryWorker)
+    monkeypatch.setattr(runner, "_metadata_pause", no_pause)
+
+    asyncio.run(runner._dietary_loop(object()))
+
+    assert asked == [good] + [bad] * runner.MAX_ATTEMPTS
+
+
+def _run_dietary_loop(monkeypatch, pending: Callable, mark: Callable) -> None:
+    """The loop with a worker that lists the foods with `pending` and marks one with `mark`."""
+
+    @contextmanager
+    def session_context():
+        yield object()
+
+    class DietaryWorker:
+        def __init__(self, session, *, should_stop, http_client=None):
+            del session, should_stop, http_client
+
+        def food_ids(self, *, skip):
+            return pending(skip)
+
+        async def mark(self, food_id):
+            return mark(food_id)
+
+    async def no_pause(_seconds):
+        await asyncio.sleep(0)
+
+    monkeypatch.setattr(runner, "get_app_settings", _settings)
+    monkeypatch.setattr(runner, "session_context", session_context)
+    monkeypatch.setattr(runner, "FoodDietaryWorker", DietaryWorker)
+    monkeypatch.setattr(runner, "_metadata_pause", no_pause)
+    asyncio.run(asyncio.wait_for(runner._dietary_loop(object()), 5))
+
+
+def test_nut_16_22_a_food_over_the_daily_limit_does_not_block_the_others(monkeypatch) -> None:
+    stop = StopEvent()
+    monkeypatch.setattr(runner, "STOP", stop)
+    costly, cheap, later = uuid4(), uuid4(), uuid4()
+    marked, asked = set(), []
+
+    def pending(skip):
+        # A page of two, like the real one of twenty: the costly food always comes first.
+        return [item for item in (costly, cheap, later) if item not in marked | skip][:2]
+
+    def mark(food_id):
+        asked.append(food_id)
+        if food_id == costly and asked.count(costly) <= runner.MAX_ATTEMPTS + 1:
+            raise OpenAIRequestRejected
+        marked.add(food_id)
+        if len(marked) == 3:
+            stop.set()
+        return True
+
+    _run_dietary_loop(monkeypatch, pending, mark)
+
+    assert asked[:3] == [costly, cheap, later]  # the same pass goes on
+    assert marked == {costly, cheap, later}  # and the refusals did not count as failures
+
+
+def test_nut_16_20_a_food_renamed_often_is_marked_every_time(monkeypatch) -> None:
+    stop = StopEvent()
+    monkeypatch.setattr(runner, "STOP", stop)
+    food, asked = uuid4(), []
+
+    def pending(skip):
+        if food in skip:
+            stop.set()
+        return [food] if food not in skip else []
+
+    def mark(food_id):
+        asked.append(food_id)
+        if len(asked) == runner.MAX_ATTEMPTS + 2:
+            stop.set()
+        return True
+
+    _run_dietary_loop(monkeypatch, pending, mark)
+
+    assert len(asked) == runner.MAX_ATTEMPTS + 2
+
+
+@pytest.mark.parametrize("asked_ai", [True, False])
+def test_nut_16_9_the_curator_reads_each_unclear_line_once(monkeypatch, asked_ai: bool) -> None:
+    stop = StopEvent()
+    lines = [1, 2]
+    asked = []
+
+    @contextmanager
+    def session_context():
+        yield object()
+
+    class LineWorker:
+        def __init__(self, session, *, should_stop, http_client=None):
+            del session, should_stop, http_client
+            self.asked = False
+
+        def line_ids(self, *, skip):
+            left = [item for item in lines if item not in skip]
+            if not left:
+                stop.set()
+            return left
+
+        async def read(self, line_id):
+            asked.append(line_id)
+            self.asked = asked_ai
+            return False  # the answer could not be used, or the provider was gone
+
+    async def no_pause(_seconds):
+        await asyncio.sleep(0)
+
+    monkeypatch.setattr(runner, "STOP", stop)
+    monkeypatch.setattr(runner, "get_app_settings", _settings)
+    monkeypatch.setattr(runner, "session_context", session_context)
+    monkeypatch.setattr(runner, "IngredientLineWorker", LineWorker)
+    monkeypatch.setattr(runner, "_metadata_pause", no_pause)
+
+    asyncio.run(runner._line_loop(object()))
+
+    # a line that the AI has not seen gets another turn
+    assert asked == (lines if asked_ai else lines * runner.MAX_ATTEMPTS)

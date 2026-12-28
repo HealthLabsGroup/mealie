@@ -307,6 +307,12 @@ enabled, deploy one Curator process: its async supervisor gives every in-flight
 decision a separate database session and releases the synchronous connection
 before awaiting provider I/O.
 
+`HEALTHLABS_NUTRITION_CURATOR_MATCHING_ENABLED=false` turns off only the matching
+of foods to nutrition tables. The other paid work goes on within the daily limit:
+recipe estimates (calories, and missing cooking time or effort), allergens and diets
+of new foods, and ingredient lines that the rules left as text. The default is
+`true`.
+
 The supervisor starts at the configured concurrency and increases it fourfold
 after stable completions, bounded by the configured maximum. The first provider
 rate-limit response freezes further growth at the reached concurrency; it does

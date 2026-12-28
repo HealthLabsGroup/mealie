@@ -4,7 +4,7 @@ import hashlib
 import json
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import partial
 from io import BytesIO
 from uuid import UUID
@@ -21,6 +21,7 @@ from mealie.db.models.recipe.recipe import HealthLabsRecipeRevision
 from mealie.db.models.users import User
 from mealie.lang.providers import Translator
 from mealie.repos.all_repositories import get_repositories
+from mealie.schema.healthlabs.dietary import HealthLabsAllergen, HealthLabsDiet, HealthLabsFoodDietaryOut
 from mealie.schema.healthlabs.identity import HealthLabsCapability
 from mealie.schema.healthlabs.recipe import (
     HealthLabsFoodOut,
@@ -37,6 +38,9 @@ from mealie.schema.recipe.recipe import HealthLabsRecipeScope as NativeRecipeSco
 from mealie.schema.recipe.recipe import RecipeDraft, RecipeOut
 from mealie.schema.user import PrivateUser
 from mealie.services.healthlabs.access_policy import RecipeAccessDenied, RecipeAccessPolicy
+from mealie.services.healthlabs.food_dietary_rules import marks_of
+from mealie.services.healthlabs.food_dietary_service import FoodDietaryService, MarkedFoods, possible_marks
+from mealie.services.healthlabs.food_names import food_names, remark_of
 from mealie.services.healthlabs.nutrition_service import NutritionService
 from mealie.services.healthlabs.recipe_metadata_service import RecipeMetadataService, _ProjectionLookupCache
 from mealie.services.recipe.recipe_service import RecipeService
@@ -66,6 +70,7 @@ class _RecipeReadProjection:
     session: Session
     nutrition: NutritionService
     metadata: RecipeMetadataService
+    marked_foods: dict[UUID, MarkedFoods] = field(default_factory=dict)
 
 
 class RecipeApiService:
@@ -287,7 +292,12 @@ class RecipeApiService:
             )
         else:
             nutrition_metadata, metadata = metadata_service.project(recipe)
-        ingredients = [self._ingredient_out(item, nutrition_service=nutrition) for item in recipe.recipe_ingredient]
+        dietary = FoodDietaryService(source_session).get_many(
+            item.food.id for item in recipe.recipe_ingredient if item.food is not None and item.food.id is not None
+        )
+        ingredients = [
+            self._ingredient_out(item, dietary, nutrition_service=nutrition) for item in recipe.recipe_ingredient
+        ]
         instructions = [
             HealthLabsInstruction(
                 title=step.title,
@@ -333,7 +343,38 @@ class RecipeApiService:
             calculated_nutrition=calculated_nutrition,
             nutrition_metadata=nutrition_metadata,
             metadata=metadata,
+            dietary=FoodDietaryService.combine(
+                [item.dietary for item in ingredients],
+                self._named_beside_foods(recipe, dietary, self._marked_foods(recipe, projection)),
+            ),
         )
+
+    def _marked_foods(self, recipe: RecipeOut | RecipeDraft, projection: _RecipeReadProjection | None) -> MarkedFoods:
+        group_id = recipe.group_id or self.user.group_id
+        if projection is None:
+            return MarkedFoods.of_group(self.session, group_id)
+        if group_id not in projection.marked_foods:  # once for a page
+            projection.marked_foods[group_id] = MarkedFoods.of_group(projection.session, group_id)
+        return projection.marked_foods[group_id]
+
+    @staticmethod
+    def _named_beside_foods(
+        recipe: RecipeOut | RecipeDraft, dietary: dict[UUID, HealthLabsFoodDietaryOut], marked: MarkedFoods
+    ) -> set[HealthLabsAllergen | HealthLabsDiet]:
+        """What the texts of the lines name and their foods do not: "1 egg, beaten in milk" of the food egg."""
+        result: set[HealthLabsAllergen | HealthLabsDiet] = set()
+        for line in recipe.recipe_ingredient:
+            food = line.food
+            if food is None or food.id is None or food.id not in dietary:
+                continue  # it is unchecked anyway
+            own = possible_marks(dietary[food.id]) | marks_of(*food_names(food))
+            note = line.note if line.note != line.original_text else None
+            for text, remark in ((line.original_text, remark_of(line.original_text or "")), (note, note)):
+                if text:
+                    result |= (
+                        marks_of(text) | marked.named_in(remark or "", [food.name, food.plural_name or ""])
+                    ) - own
+        return result
 
     @staticmethod
     def _reload_recipe(recipe_id: UUID, projection: _RecipeReadProjection) -> RecipeOut | None:
@@ -416,8 +457,15 @@ class RecipeApiService:
             raise HealthLabsInvalidImage("Image content does not match its content type")
         return extension
 
-    def _ingredient_out(self, item, *, nutrition_service: NutritionService | None = None) -> HealthLabsIngredientOut:
+    def _ingredient_out(
+        self,
+        item,
+        dietary: dict[UUID, HealthLabsFoodDietaryOut],
+        *,
+        nutrition_service: NutritionService | None = None,
+    ) -> HealthLabsIngredientOut:
         nutrition = None
+        food_dietary = dietary.get(item.food.id) if item.food is not None else None
         if item.food is not None and item.food.id is not None:
             nutrition = (nutrition_service or self.nutrition).food_facts(
                 item.food.id,
@@ -432,6 +480,7 @@ class RecipeApiService:
                 plural_name=item.food.plural_name,
                 description=item.food.description or "",
                 nutrition=nutrition.food_match if nutrition is not None else None,
+                dietary=food_dietary,
             )
         unit = None
         if item.unit is not None and item.unit.id is not None:
@@ -451,6 +500,7 @@ class RecipeApiService:
             original_text=item.original_text,
             title=item.title,
             nutrition=nutrition,
+            dietary=food_dietary,
         )
 
     @staticmethod

@@ -207,9 +207,12 @@ def _linked(api_client, headers, database, identity, text: str) -> tuple[dict, U
     return recipe, group_id
 
 
-@pytest.mark.parametrize("status", [CONTAINS, HealthLabsDietaryStatus.DEPENDS_ON_PRODUCT])
+@pytest.mark.parametrize(
+    ("status", "unknown"),
+    [(CONTAINS, ["milk"]), (HealthLabsDietaryStatus.DEPENDS_ON_PRODUCT, [])],  # only new lines are held for "possible"
+)
 def test_nut_16_19_the_marks_of_another_food_in_a_linked_line_count(
-    api_client: TestClient, healthlabs_provision: Callable, unfiltered_database: AllRepositories, status
+    api_client: TestClient, healthlabs_provision: Callable, unfiltered_database: AllRepositories, status, unknown
 ) -> None:
     identity, headers = healthlabs_provision()
     recipe, group_id = _linked(api_client, headers, unfiltered_database, identity, "1 cup rice, plus zorblat")
@@ -220,7 +223,7 @@ def test_nut_16_19_the_marks_of_another_food_in_a_linked_line_count(
     _mark(unfiltered_database, group_id, zorblat.id, milk=status)
 
     allergens = _read(api_client, headers, recipe)["dietary"]["allergens"]
-    assert [key for key, value in allergens.items() if value == "couldnt_check"] == ["milk"]
+    assert [key for key, value in allergens.items() if value == "couldnt_check"] == unknown
 
     _mark(unfiltered_database, group_id, zorblat.id)  # new marks count at once
     assert _read(api_client, headers, recipe)["dietary"]["allergens"]["milk"] == "doesnt_contain"
@@ -239,7 +242,7 @@ def test_nut_16_19_a_food_of_another_group_says_nothing(
     assert _read(api_client, headers, recipe)["dietary"]["allergens"]["milk"] == "doesnt_contain"
 
 
-def test_nut_16_19_an_unchecked_name_is_stronger_than_a_possible_one() -> None:
+def test_nut_16_19_a_possible_allergen_stays_possible() -> None:
     marks = dict.fromkeys(HealthLabsAllergen, FREE)
     diets = dict.fromkeys(HealthLabsDiet, FREE)
     possible = HealthLabsDietary(
@@ -253,7 +256,7 @@ def test_nut_16_19_an_unchecked_name_is_stronger_than_a_possible_one() -> None:
 
     combined = FoodDietaryService.combine([possible], {HealthLabsAllergen.MILK, HealthLabsAllergen.EGGS})
 
-    assert combined.allergens[HealthLabsAllergen.MILK] == "couldnt_check"
+    assert combined.allergens[HealthLabsAllergen.MILK] == "depends_on_product"
     assert combined.allergens[HealthLabsAllergen.EGGS] == "contains"
 
 

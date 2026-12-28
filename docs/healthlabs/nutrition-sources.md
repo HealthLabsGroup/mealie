@@ -137,14 +137,17 @@ A line that names an allergen, meat, or another food that has or may have an all
 beside its own food ("1 egg, beaten in milk") is not linked by the rules; it stays text
 for review. So does a line that names a food nobody has checked, or a name that several
 foods share. The note that a person wrote beside the line is read too. What a food is
-used for ("1 lime, for the yoghurt") and what is done with its parts ("seeds removed") do
-not hold a line back. When the curator marks a food, lines for review that name it are
-tried again by the free rules.
+used for ("1 lime, for the yoghurt") and a bare word for a form or a cut ("seeds
+removed", "cut into chips", "oil from the jar") do not hold a line back. When the curator
+marks a food, lines for review that name it are tried again by the free rules.
 
 A line that is linked anyway, for example by a person, is checked whenever the recipe is
-read: by its text and by the marks of the other foods of the group that it names. Unless
-an ingredient of the recipe `contains` the allergen, the recipe reads `couldnt_check` for
-it, also when another ingredient may have it. Another food without marks is not seen here.
+read: by its text and by the marks of the other foods of the group that it names. When no
+ingredient of the recipe has or may have the allergen, the recipe reads `couldnt_check`
+for it. Here another food counts only for what it `contains`, while a new line is also
+held for what the other food may contain: "1 cup oats, plus pesto" with a pesto that only
+may contain milk stays text when it is new, and an already linked one reads as before.
+Another food without marks is not seen when a recipe is read.
 
 Marks belong to the name of the food. A new name (more than another case or spacing)
 drops them, also marks given by a person, and the curator marks the food again. When

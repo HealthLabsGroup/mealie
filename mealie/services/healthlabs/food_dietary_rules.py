@@ -20,8 +20,8 @@ _LOOKALIKES = re.compile(
     r"(?:rice|glass|konjac)(?: vermicelli)? noodles?|100 ?% buckwheat(?: soba)? noodles|(?:рисов|стеклян|склян)\w* (?:лапш|локшин)\w*|"
     r"pasta (?:sauce|water)|water chestnuts?|nutmeg|"
     r"hamburger (?=buns?|rolls?|pickles?)|gelatine?[- ]free|"
-    r"(?:flax|chia|linseed) ?(?:seed )?eggs?|egg[- ]sized|(?:egg|milk|cream|yogh?urt) alternatives?|egg replacers?|"
-    r"alternative to (?:milk|cream|eggs?)|(?:льнян\w+|чиа) яйц\w*|кокосов\w+ манн\w*|"
+    r"(?:flax|chia|linseed) ?(?:seed )?eggs?|egg[- ]sized|(?:egg|milk|yogh?urt) alternatives?|egg replacers?|"
+    r"alternative to (?:milk|eggs?)|(?:льнян\w+|чиа) яйц\w*|кокосов\w+ манн\w*|"
     r"мускатн\w+ (?:орех|горіх)\w*|кедров\w+ (?:орех|горіх)\w*|курин\w+ (?=яйц|яиц|яєц)",
     re.IGNORECASE,
 )

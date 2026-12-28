@@ -534,12 +534,15 @@ def test_nut_16_6_plain_notes_still_settle(unique_user_fn_scoped: TestUser, text
     assert row.food_id == foods[food].id
 
 
-@pytest.mark.parametrize(("text", "linked"), [("1 egg, beaten in milk", False), ("1 egg, beaten", True)])
+@pytest.mark.parametrize(
+    ("text", "linked"), [("1 egg, beaten in milk", False), ("1 egg and pesto", False), ("1 egg, beaten", True)]
+)
 def test_nut_16_1_a_choice_of_the_curator_does_not_hide_an_allergen(
     unique_user_fn_scoped: TestUser, text: str, linked: bool
 ) -> None:
     user = unique_user_fn_scoped
     egg, piece = _food(user, "egg"), _unit(user, "piece")
+    _mark(user, _food(user, "pesto"), HealthLabsAllergen.MILK)
     row = _line(user, text)
 
     selected = _service(user).apply_selected(row, quantity=1, food_id=egg.id, unit_id=piece.id, expected_input=text)

@@ -48,7 +48,7 @@ ANOTHER_FOOD = re.compile(r"\b(?:and|plus|и|та|й|плюс)\b|[&+]|[^\W\d]\s*
 # "for the yoghurt" says what the food is used for; the yoghurt has its own line. "plus butter for greasing" does not.
 USED_FOR = re.compile(r"\b(?:for|для)\b(?:(?!\bplus\b|\bплюс\b)[^,;()+])*", re.IGNORECASE)
 # Where a remark after the food starts: "1 cup oats, plus pesto"
-REMARK = re.compile(r"[,;(+]|\b(?:plus|in|плюс)\b", re.IGNORECASE)
+REMARK = re.compile(r"[,;(+&/]|\b(?:plus|in|and|or|with|плюс|и|та|й|или|либо|або|чи|с|з)\b", re.IGNORECASE)
 MAX_FOOD_WORDS = 4
 _WORD = re.compile(r"[^\W\d_]+(?:['’-][^\W\d_]+)*")
 CONTAINS, DEPENDS = HealthLabsDietaryStatus.CONTAINS, HealthLabsDietaryStatus.DEPENDS_ON_PRODUCT

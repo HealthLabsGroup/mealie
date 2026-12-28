@@ -151,6 +151,53 @@ def test_nut_16_12_a_choice_counts_every_food_in_it(
     assert (allergens["milk"], allergens["eggs"]) == ("depends_on_product", "doesnt_contain")
 
 
+def test_nut_16_1_recipe_is_not_free_of_an_allergen_that_a_line_names(
+    api_client: TestClient, healthlabs_provision: Callable, unfiltered_database: AllRepositories
+) -> None:
+    """Also for a line that was linked before, or by a person."""
+    identity, headers = healthlabs_provision()
+    lines = [
+        {"quantity": 1, "food": {"name": "oats"}, "originalText": "1 cup oats, plus butter for greasing"},
+        {"quantity": 1, "food": {"name": "lime"}, "note": "juiced, for the mayo"},
+    ]
+    recipe = _create(api_client, headers, lines)
+    group_id = _group_id(unfiltered_database, identity)
+    for line in recipe["ingredients"]:
+        _mark(unfiltered_database, group_id, UUID(line["food"]["id"]))
+
+    result = _read(api_client, headers, recipe)
+
+    unknown = {key for key, status in result["dietary"]["allergens"].items() if status == "couldnt_check"}
+    # not gluten: oats are the food of the line, and its own marks count
+    assert unknown == {"milk", "eggs"}
+    assert result["dietary"]["diets"] == {
+        "vegetarian": "doesnt_contain",
+        "vegan": "couldnt_check",
+        "pescatarian": "doesnt_contain",
+    }
+    assert result["ingredients"][0]["dietary"]["allergens"]["milk"] == "doesnt_contain"
+
+
+def test_nut_16_1_another_line_with_the_allergen_answers_for_the_recipe(
+    api_client: TestClient, healthlabs_provision: Callable, unfiltered_database: AllRepositories
+) -> None:
+    identity, headers = healthlabs_provision()
+    lines = [
+        {"quantity": 1, "food": {"name": "lime"}, "originalText": "1 lime, for the yoghurt"},
+        {"quantity": 1, "food": {"name": "yoghurt"}, "originalText": "1 pot yoghurt"},
+    ]
+    recipe = _create(api_client, headers, lines)
+    group_id = _group_id(unfiltered_database, identity)
+    lime, yoghurt = (UUID(line["food"]["id"]) for line in recipe["ingredients"])
+    _mark(unfiltered_database, group_id, lime)
+    _mark(unfiltered_database, group_id, yoghurt, milk=CONTAINS)
+
+    allergens = _read(api_client, headers, recipe)["dietary"]["allergens"]
+
+    assert allergens["milk"] == "contains"
+    assert set(allergens.values()) == {"contains", "doesnt_contain"}
+
+
 def test_nut_16_13_a_heading_over_a_line_is_not_an_ingredient(
     api_client: TestClient, healthlabs_provision: Callable, unfiltered_database: AllRepositories
 ) -> None:

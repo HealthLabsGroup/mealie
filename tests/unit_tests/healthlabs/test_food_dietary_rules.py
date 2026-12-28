@@ -1,3 +1,5 @@
+from time import perf_counter
+
 import pytest
 
 from mealie.schema.healthlabs.dietary import HealthLabsAllergen as A
@@ -140,3 +142,94 @@ def test_nut_16_2_rules_do_not_miss_or_invent_an_allergen(name: str, expected: s
 )
 def test_nut_16_2_labels_and_meat_names(name: str, expected: set[D]) -> None:
     assert broken_diets(name) == expected
+
+
+@pytest.mark.parametrize(
+    ("name", "expected"),
+    [
+        ("лапша", {A.GLUTEN}),
+        ("локшина", {A.GLUTEN}),
+        ("рисовая лапша", set()),
+        ("half and half", {A.MILK}),
+        ("half-and-half", {A.MILK}),
+        ("half & half", {A.MILK}),
+        ("vegan half and half", set()),
+        ("shell fish", {A.CRUSTACEANS, A.MOLLUSCS}),
+        ("сельдь", {A.FISH}),
+        ("селедка", {A.FISH}),
+        ("ржаной хлеб", {A.GLUTEN}),
+        # flour and milk of something else, also with the noun first
+        ("мука зеленой гречки", set()),
+        ("мука из зелёной гречки", set()),
+        ("мука пшенная", set()),
+        ("пшенная мука", set()),
+        ("мука пшеничная", {A.GLUTEN}),
+        ("мука из пшеницы", {A.GLUTEN}),
+        ("мука амаранта или нутовая", set()),
+        ("мука нутовая или из киноа", set()),
+        ("мука из киноа", set()),
+        ("мука из киноа или обычная", {A.GLUTEN}),
+        ("мука овсяная", {A.GLUTEN}),
+        ("мука (нутовая или миндальная)", {A.TREE_NUTS}),
+        ("кедровое молоко", set()),
+        ("кедровое или миндальное молоко", {A.TREE_NUTS}),
+        ("молоко кешью", {A.TREE_NUTS}),
+        ("молоко из тыквенных семян", set()),
+        ("молоко из черного кунжута", {A.SESAME}),
+        ("молоко миндальное или обычное", {A.TREE_NUTS, A.MILK}),
+        ("молоко из холодильника", {A.MILK}),
+        ("растительный йогурт", set()),
+        ("oat double cream", {A.GLUTEN}),
+        ("almond milk yogurt", {A.TREE_NUTS}),
+        ("milk alternative", set()),
+        ("grated gruyere (or vegetarian hard cheese alternative)", {A.MILK}),
+        ("egg substitute", {A.EGGS}),
+        ("hazelnut whipped cream", {A.TREE_NUTS, A.MILK}),
+        ("молоко кокосовое, коровье", {A.MILK}),
+        ("молоко миндальное, обычное", {A.TREE_NUTS, A.MILK}),
+        ("butter or runner beans", {A.MILK}),
+        ("cashew cheese", {A.TREE_NUTS}),
+        # eggs that are none
+        ("льняное яйцо", set()),
+        ("чиа яйцо", set()),
+        ("egg alternative", set()),
+        ("potatoes in egg-sized pieces", set()),
+        # words inside other words
+        ("сельдерей", {A.CELERY}),
+        ("пажитник", set()),
+        ("вода комнатной температуры", set()),
+        ("темпе", {A.SOY}),
+        ("rice noodle nests", set()),
+        ("100% buckwheat soba noodles", set()),
+    ],
+)
+def test_nut_16_2_rules_on_names_from_real_recipes(name: str, expected: set[A]) -> None:
+    assert named_allergens(name) == expected
+
+
+@pytest.mark.parametrize(
+    ("name", "expected"),
+    [
+        ("колбаса", set(D)),
+        ("ковбаса", set(D)),
+        ("веганская колбаса", set()),
+        ("вегетарианская колбаса", set()),
+        ("курка", set(D)),
+        ("куриное филе", set(D)),
+        ("куркума", set()),
+        ("яйцо куриное", {D.VEGAN}),
+        ("яйца перепелиные или куриные", {D.VEGAN}),
+        ("яйца вареные и куриное филе", set(D)),
+        ("яйцо, куриное филе", set(D)),
+        ("lamb’s lettuce", set()),
+        ("half and half", {D.VEGAN}),
+    ],
+)
+def test_nut_16_2_diets_of_names_from_real_recipes(name: str, expected: set[D]) -> None:
+    assert broken_diets(name) == expected
+
+
+def test_nut_16_2_a_long_word_is_read_in_a_moment() -> None:
+    started = perf_counter()
+    named_allergens("миндал" * 8000)
+    assert perf_counter() - started < 1

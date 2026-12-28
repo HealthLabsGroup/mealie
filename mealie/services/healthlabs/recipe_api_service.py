@@ -21,7 +21,7 @@ from mealie.db.models.recipe.recipe import HealthLabsRecipeRevision
 from mealie.db.models.users import User
 from mealie.lang.providers import Translator
 from mealie.repos.all_repositories import get_repositories
-from mealie.schema.healthlabs.dietary import HealthLabsFoodDietaryOut
+from mealie.schema.healthlabs.dietary import HealthLabsAllergen, HealthLabsDiet, HealthLabsFoodDietaryOut
 from mealie.schema.healthlabs.identity import HealthLabsCapability
 from mealie.schema.healthlabs.recipe import (
     HealthLabsFoodOut,
@@ -38,7 +38,9 @@ from mealie.schema.recipe.recipe import HealthLabsRecipeScope as NativeRecipeSco
 from mealie.schema.recipe.recipe import Recipe
 from mealie.schema.user import PrivateUser
 from mealie.services.healthlabs.access_policy import RecipeAccessDenied, RecipeAccessPolicy
+from mealie.services.healthlabs.food_dietary_rules import named_beside
 from mealie.services.healthlabs.food_dietary_service import FoodDietaryService
+from mealie.services.healthlabs.food_names import food_names
 from mealie.services.healthlabs.nutrition_service import NutritionService
 from mealie.services.healthlabs.recipe_metadata_service import RecipeMetadataService, _ProjectionLookupCache
 from mealie.services.recipe.recipe_service import RecipeService
@@ -339,8 +341,22 @@ class RecipeApiService:
             calculated_nutrition=calculated_nutrition,
             nutrition_metadata=nutrition_metadata,
             metadata=metadata,
-            dietary=FoodDietaryService.combine([item.dietary for item in ingredients]),
+            dietary=FoodDietaryService.combine(
+                [item.dietary for item in ingredients], self._named_beside_foods(recipe.recipe_ingredient)
+            ),
         )
+
+    @staticmethod
+    def _named_beside_foods(lines) -> set[HealthLabsAllergen | HealthLabsDiet]:
+        """What the texts of the lines name and their foods do not: "1 egg, beaten in milk" of the food egg."""
+        return {
+            mark
+            for line in lines
+            if line.food is not None
+            for text in {line.original_text, line.note}
+            if text
+            for mark in named_beside(text, food_names(line.food))
+        }
 
     @staticmethod
     def _reload_recipe(recipe_id: UUID, projection: _RecipeReadProjection) -> Recipe | None:

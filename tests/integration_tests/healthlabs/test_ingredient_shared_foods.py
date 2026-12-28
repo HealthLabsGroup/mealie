@@ -12,9 +12,16 @@ import sqlalchemy as sa
 from mealie.db.models.healthlabs import HealthLabsNutritionWork
 from mealie.db.models.recipe import IngredientFoodModel, RecipeIngredientModel
 from mealie.lang.providers import get_locale_provider
+from mealie.schema.healthlabs.dietary import (
+    HealthLabsAllergen,
+    HealthLabsDiet,
+    HealthLabsDietaryStatus,
+    HealthLabsFoodDietaryWrite,
+)
 from mealie.schema.recipe import Recipe, RecipeIngredient, SaveIngredientFood, SaveIngredientUnit
 from mealie.schema.recipe.recipe_ingredient import CreateIngredientFoodAlias
 from mealie.services.healthlabs import nutrition_worker
+from mealie.services.healthlabs.food_dietary_service import FoodDietaryService
 from mealie.services.healthlabs.ingredient_structure_service import IngredientStructureService
 from mealie.services.healthlabs.nutrition_worker import NutritionReconciliationWorker
 from tests.utils import TestUser
@@ -47,6 +54,19 @@ def _food(user: TestUser, name: str, **kwargs):
 
 def _unit(user: TestUser, name: str, **kwargs):
     return user.repos.ingredient_units.create(SaveIngredientUnit(group_id=user.group_id, name=name, **kwargs))
+
+
+def _mark(user: TestUser, food, *contains: HealthLabsAllergen) -> None:
+    free = HealthLabsDietaryStatus.DOESNT_CONTAIN
+    marks = dict.fromkeys(HealthLabsAllergen, free) | dict.fromkeys(contains, HealthLabsDietaryStatus.CONTAINS)
+    diets = dict.fromkeys(HealthLabsDiet, free)
+    if HealthLabsAllergen.MILK in contains:
+        diets[HealthLabsDiet.VEGAN] = HealthLabsDietaryStatus.CONTAINS
+    FoodDietaryService(user.repos.session).upsert_many(
+        user.group_id,
+        [HealthLabsFoodDietaryWrite(food_id=food.id, allergens=marks, diets=diets, source="rules")],
+    )
+    user.repos.session.commit()
 
 
 def _food_names(user: TestUser) -> list[str]:
@@ -452,3 +472,77 @@ def test_nut_16_7_backfill_keeps_an_amount_that_the_text_does_not_repeat(unique_
     user.repos.session.expire_all()
 
     assert (row.quantity, row.food_id) == (2, food.id)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "1 cup oats, plus butter for greasing",
+        "1 egg, beaten in milk",
+        "1 cup rice, cooked in chicken stock",
+        "1 cup oats, plus pesto",
+    ],
+)
+def test_nut_16_1_line_that_names_another_allergen_stays_text(unique_user_fn_scoped: TestUser, text: str) -> None:
+    user = unique_user_fn_scoped
+    _unit(user, "cup")
+    foods = {name: _food(user, name) for name in ("egg", "oats", "pesto", "rice")}
+    _mark(user, foods["oats"])
+    _mark(user, foods["pesto"], HealthLabsAllergen.MILK)  # only its marks tell, the name does not
+    row = _line(user, text)
+
+    _run(user)
+
+    work = _work(user, row)
+    assert row.food_id is None and work is not None and work.state == "review_required"
+    assert _food_names(user) == sorted(foods)
+
+
+def test_nut_16_1_line_that_names_another_allergen_adds_no_food(unique_user_fn_scoped: TestUser) -> None:
+    user = unique_user_fn_scoped
+    row = _line(user, "2 carrots, fried in butter")
+
+    _run(user)
+
+    assert row.food_id is None and _food_names(user) == []
+
+
+@pytest.mark.parametrize(
+    ("text", "food"),
+    [
+        ("1 cup oats, chopped", "oats"),
+        ("1 cup butter, at room temperature", "butter"),
+        ("1 cup butter, melted, for serving", "butter"),
+        ("1 cup oats, plus extra for serving", "oats"),
+        ("1 cup oats, plus salt", "oats"),  # a second food without an allergen hides nothing
+        ("1 cup oats, for the yoghurt", "oats"),  # what the food is used for is not in the line
+        ("1 cup pesto (contains milk)", "pesto"),
+        ("1 cup борошна", "flour"),
+    ],
+)
+def test_nut_16_6_plain_notes_still_settle(unique_user_fn_scoped: TestUser, text: str, food: str) -> None:
+    user = unique_user_fn_scoped
+    _unit(user, "cup")
+    foods = {name: _food(user, name) for name in ("butter", "oats", "pesto", "salt")}
+    foods["flour"] = _food(user, "flour", aliases=[CreateIngredientFoodAlias(name="борошна")])
+    _mark(user, foods["salt"])
+    _mark(user, foods["pesto"], HealthLabsAllergen.MILK)
+    row = _line(user, text)
+
+    _run(user)
+
+    assert row.food_id == foods[food].id
+
+
+@pytest.mark.parametrize(("text", "linked"), [("1 egg, beaten in milk", False), ("1 egg, beaten", True)])
+def test_nut_16_1_a_choice_of_the_curator_does_not_hide_an_allergen(
+    unique_user_fn_scoped: TestUser, text: str, linked: bool
+) -> None:
+    user = unique_user_fn_scoped
+    egg, piece = _food(user, "egg"), _unit(user, "piece")
+    row = _line(user, text)
+
+    selected = _service(user).apply_selected(row, quantity=1, food_id=egg.id, unit_id=piece.id, expected_input=text)
+
+    assert selected is linked
+    assert (row.food_id is not None) is linked

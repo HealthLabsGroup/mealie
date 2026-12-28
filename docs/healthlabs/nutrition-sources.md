@@ -133,6 +133,12 @@ uses it reads `couldnt_check` unless another ingredient `contains` the allergen.
 line that is only text counts the same way. None of these ever reads as
 `doesnt_contain`.
 
+A line that names an allergen, meat, or another food with an allergen beside its own
+food ("1 egg, beaten in milk") is not linked by the rules; it stays text for review.
+What a food is used for ("1 lime, for the yoghurt") does not hold a line back. When a
+line is linked anyway, for example by a person, and no ingredient of the recipe
+`contains` what its text names, the recipe reads `couldnt_check` for it.
+
 Marks belong to the name of the food. A new name (more than another case or spacing)
 drops them, also marks given by a person, and the curator marks the food again. When
 two foods are merged, a `doesnt_contain` of the target becomes `depends_on_product`

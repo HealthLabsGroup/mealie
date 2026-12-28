@@ -2,6 +2,7 @@
 
 import json
 from functools import lru_cache
+from typing import Any
 
 from mealie.db.models.recipe import IngredientFoodModel
 from mealie.repos.seed.resources import foods
@@ -41,3 +42,9 @@ def known_foods() -> dict[str, tuple[str, str | None]]:
                 if name:
                     result.setdefault(IngredientFoodModel.normalize(name), entry)
     return result
+
+
+def food_names(food: Any) -> list[str]:
+    """Every name that a food is stored under."""
+    names = (food.name, food.plural_name, *(alias.name for alias in food.aliases or []))
+    return [name for name in names if name]

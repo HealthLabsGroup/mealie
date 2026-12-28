@@ -73,6 +73,7 @@ def backfill_ingredient_structure(
 
             counts["candidates"] += 1
             if apply:
+                # The amount may stand only in the column ("2" and "eggs, beaten"), so a text without one keeps it.
                 if ingredient.quantity is not None:
                     row.quantity = ingredient.quantity
                 assert isinstance(ingredient.food, IngredientFoodOut)

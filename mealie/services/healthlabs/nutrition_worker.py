@@ -92,7 +92,7 @@ class NutritionReconciliationWorker:
         self.group_id = group_id
         self.should_stop = should_stop
         self.provider_exhausted = False
-        self._structure_services: dict[UUID, IngredientStructureService] = {}
+        self._structure_services: dict[UUID, tuple[str, IngredientStructureService]] = {}
         self._fixed_now = now
         self.now = now or get_utc_now()
         self.fingerprints = NutritionFingerprintService(
@@ -138,8 +138,9 @@ class NutritionReconciliationWorker:
             except Exception as exc:
                 self.session.rollback()
                 self._structure_services.clear()  # may hold a food that was just rolled back
-                terminal = self._record_failure(work_id, exc)
-                failed += int(terminal)
+                state = self._record_failure(work_id, exc)
+                failed += int(state == "failed")
+                review_required += int(state == "review_required")
 
         return NutritionWorkerReport(
             discovered=discovered,
@@ -472,10 +473,7 @@ class NutritionReconciliationWorker:
             original_text=ingredient.original_text,
             title=ingredient.title,
         )
-        service = self._structure_services.get(work.group_id)
-        if service is None:
-            service = IngredientStructureService(self.session, work.group_id, get_locale_provider())
-            self._structure_services[work.group_id] = service
+        service = self._structure_service(work.group_id)
         if service.structure(value):
             self._apply_ingredient(ingredient, value)
             work.state = "completed"
@@ -558,6 +556,19 @@ class NutritionReconciliationWorker:
 
         if self.provider_resolver is not None:
             work.result = {**work.result, "executionProvider": provider.identity_context()}
+
+    def _structure_service(self, group_id: UUID) -> IngredientStructureService:
+        """The food list is slow to read, so it is kept for the next line until somebody changes it."""
+        # A new instance, because self.fingerprints remembers the revision of the start.
+        revision = NutritionFingerprintService(
+            self.session, country=self.country, provider_enabled=self.provider_enabled
+        ).catalogue_revision(group_id)
+        kept = self._structure_services.get(group_id)
+        if kept is not None and kept[0] == revision:
+            return kept[1]
+        service = IngredientStructureService(self.session, group_id, get_locale_provider())
+        self._structure_services[group_id] = (revision, service)
+        return service
 
     @staticmethod
     def _apply_ingredient(ingredient: RecipeIngredientModel, value: RecipeIngredient) -> None:
@@ -778,10 +789,11 @@ class NutritionReconciliationWorker:
                 "quantity": ingredient.quantity,
             }
 
-    def _record_failure(self, work_id: UUID, exc: Exception) -> bool:
+    def _record_failure(self, work_id: UUID, exc: Exception) -> str | None:
+        """The state that the work is left in."""
         work = self.session.get(HealthLabsNutritionWork, work_id)
         if work is None:
-            return False
+            return None
         work.attempt_count += 1
         work.lease_expires_at = None
         work.last_error = type(exc).__name__[:255]
@@ -789,16 +801,14 @@ class NutritionReconciliationWorker:
             # The line is still readable text; a person can link it without the provider.
             work.state = "review_required"
             work.result = {"reason": "attempts_exhausted"}
-            terminal = False
         elif work.attempt_count >= 3:
             work.state = "failed"
-            terminal = True
         else:
             work.state = "pending"
             work.next_attempt_at = self._current_time() + RETRY_DELAYS[work.attempt_count - 1]
-            terminal = False
+        state = work.state
         self.session.commit()
-        return terminal
+        return state
 
     def _delete_stale_work(self) -> None:
         active_lease = sa.and_(

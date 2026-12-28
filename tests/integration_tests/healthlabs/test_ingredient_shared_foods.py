@@ -368,3 +368,87 @@ def test_nut_16_8_ai_does_not_hide_a_second_food(unique_user_fn_scoped: TestUser
 
     assert _service(user).apply_provider(line, answer) is linked
     assert (line.food is not None) is linked
+
+
+def test_nut_16_6_a_line_uses_the_food_list_of_this_moment(unique_user_fn_scoped: TestUser, monkeypatch) -> None:
+    """An alias moved to another food while the worker runs: the next line must not get the old food's allergens."""
+    user = unique_user_fn_scoped
+    _unit(user, "cup")
+    drink = _food(user, "oat drink", aliases=[IngredientFoodAliasCreate(name="milk")])
+    dairy = _food(user, "whole milk")
+    lines = [_line(user, "1 cup milk"), _line(user, "2 cup milk")]
+    original = NutritionReconciliationWorker._apply_ingredient
+    read: list[int] = []
+
+    def move_alias_after_the_first(ingredient: RecipeIngredientModel, value: RecipeIngredient) -> None:
+        original(ingredient, value)
+        read.append(ingredient.id)
+        if len(read) == 1:
+            user.repos.session.commit()
+            for food, aliases in ((drink, []), (dairy, [IngredientFoodAliasCreate(name="milk")])):
+                user.repos.ingredient_foods.update(
+                    food.id, IngredientFoodSave(group_id=user.group_id, name=food.name, aliases=aliases)
+                )
+
+    monkeypatch.setattr(
+        nutrition_worker.NutritionReconciliationWorker, "_apply_ingredient", staticmethod(move_alias_after_the_first)
+    )
+    _run(user)
+
+    linked = {row.id: row.food_id for row in lines}
+    assert [linked[line_id] for line_id in read] == [drink.id, dairy.id]
+
+
+def test_nut_16_6_the_food_list_is_read_once_while_it_stays_the_same(
+    unique_user_fn_scoped: TestUser, monkeypatch
+) -> None:
+    user = unique_user_fn_scoped
+    _unit(user, "cup")
+    _food(user, "milk")
+    lines = [_line(user, f"{number} cup milk") for number in (1, 2, 3)]
+    built: list[object] = []
+
+    class Counted(IngredientStructureService):
+        def __init__(self, *args) -> None:
+            built.append(args)
+            super().__init__(*args)
+
+    monkeypatch.setattr(nutrition_worker, "IngredientStructureService", Counted)
+    asyncio.run(NutritionReconciliationWorker(user.repos.session, group_id=user.group_id, batch_size=60, now=NOW).run())
+    user.repos.session.expire_all()
+
+    assert all(row.food_id for row in lines)
+    assert len(built) == 1
+
+
+def test_nut_16_8_a_line_given_up_is_counted_for_review(unique_user_fn_scoped: TestUser, monkeypatch) -> None:
+    user = unique_user_fn_scoped
+    row = _line(user, "1 gorbleflax")
+
+    def crash(*_args) -> None:
+        raise RuntimeError
+
+    monkeypatch.setattr(nutrition_worker.NutritionReconciliationWorker, "_apply_ingredient", staticmethod(crash))
+
+    def run():
+        report = asyncio.run(NutritionReconciliationWorker(user.repos.session, group_id=user.group_id, now=NOW).run())
+        work = _work(user, row)
+        assert work is not None
+        work.next_attempt_at = NOW
+        user.repos.session.commit()
+        return report.review_required, report.failed
+
+    assert [run() for _ in range(3)] == [(0, 0), (0, 0), (1, 0)]
+
+
+def test_nut_16_7_backfill_keeps_an_amount_that_the_text_does_not_repeat(unique_user_fn_scoped: TestUser) -> None:
+    user = unique_user_fn_scoped
+    food = _food(user, "egg", plural_name="eggs")
+    row = _line(user, "eggs, beaten")
+    row.quantity = 2
+    user.repos.session.commit()
+
+    runpy.run_path(str(BACKFILL))["backfill_ingredient_structure"](user.repos.session, apply=True)
+    user.repos.session.expire_all()
+
+    assert (row.quantity, row.food_id) == (2, food.id)

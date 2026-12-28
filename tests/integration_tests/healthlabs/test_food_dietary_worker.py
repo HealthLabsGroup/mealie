@@ -195,8 +195,6 @@ def test_nut_16_2_a_rule_that_disagrees_makes_it_possible(unique_user_fn_scoped,
 
 def test_nut_16_11_a_rename_while_the_marks_are_saved_wins(unique_user_fn_scoped, curator_settings, monkeypatch):
     user = unique_user_fn_scoped
-    if user.repos.session.get_bind().dialect.name == "sqlite":
-        pytest.skip("SQLite has a single writer")
     _provider(user)
     food = _food(user, "zorblat")
     _answer(monkeypatch, user, Calls())

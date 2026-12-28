@@ -11,6 +11,7 @@ import re
 import unicodedata
 from collections.abc import Callable
 from hashlib import sha256
+from itertools import permutations
 from typing import Literal
 
 import sqlalchemy as sa
@@ -20,13 +21,13 @@ from sqlalchemy.orm import Session
 from mealie.db.models.group.ai_providers import AIProvider, AIProviderSettings
 from mealie.db.models.healthlabs import HealthLabsNutritionWork
 from mealie.db.models.recipe import RecipeIngredientModel, RecipeModel
-from mealie.db.models.recipe.instruction import RecipeIngredientRefLink
+from mealie.db.models.recipe.instruction import RecipeIngredientRefLink, RecipeInstruction
 from mealie.lang.providers import get_locale_provider
 from mealie.repos.all_repositories import get_repositories
-from mealie.schema.recipe import IngredientFoodOut
+from mealie.schema.recipe import IngredientFoodCreate, IngredientFoodOut, IngredientUnitOut
 from mealie.services.healthlabs.food_dietary_rules import broken_diets, named_allergens
 from mealie.services.healthlabs.food_names import number_variants
-from mealie.services.healthlabs.ingredient_structure_service import NEW_FOOD_NAME, IngredientStructureService
+from mealie.services.healthlabs.ingredient_structure_service import NEW_FOOD_NAME, SERVINGS, IngredientStructureService
 from mealie.services.healthlabs.nutrition_provider_resolution import CuratorProviderResolver, resolve_default_provider
 from mealie.services.healthlabs.revision_service import RecipeRevisionService
 from mealie.services.healthlabs.strict_ai import StrictAI, StrictAnswer
@@ -38,6 +39,7 @@ MAX_TEXT = 500
 _NUMBER = re.compile(r"\d+\s+\d+\s*/\s*\d+|\d+\s*/\s*\d+|\d+(?:[.,]\d+)?")
 _FOR = re.compile(r"(?:for|для)\b", re.IGNORECASE)
 _WORD = re.compile(r"[^\W\d_]+")
+_OTHER_ALPHABET = re.compile(r"[^\W\d_a-zà-öø-ÿ]")
 _SMALL_WORDS = {"and", "or", "of", "with", "the", "in", "a"}
 
 PROMPT = """You read one ingredient line of a recipe library. People with food allergies rely on your answer.
@@ -86,7 +88,7 @@ def _numbers(text: str) -> set[float]:
 
 def _in_text(name: str, text: str) -> bool:
     """Whether an English line really says this name. Other alphabets are translated, so words cannot be compared."""
-    if re.search(r"[^\W\d_a-zà-öø-ÿ]", text.lower()):
+    if _OTHER_ALPHABET.search(text.lower()):
         return True
     words = set(_WORD.findall(text.lower()))
     said = words | {variant for word in words for variant in number_variants(word)}
@@ -98,7 +100,11 @@ def supported_foods(answer: IngredientLineAnswer, text: str) -> list[str]:
     foods = list(dict.fromkeys(" ".join(food.lower().split()) for food in answer.foods))
     if answer.kind not in ("choice", "all") or not 1 <= len(foods) <= MAX_FOODS:
         return []
+    if answer.kind == "choice" and len(foods) < 2:
+        return []
     if not all(NEW_FOOD_NAME.fullmatch(food) and _in_text(food, text) for food in foods):
+        return []
+    if any(SERVINGS.fullmatch(food) for food in foods):
         return []
     # What the written rules see in the line must be in the foods too, or an allergen would disappear.
     if named_allergens(text) - {mark for food in foods for mark in named_allergens(food)}:
@@ -112,10 +118,9 @@ def has_no_food(answer: IngredientLineAnswer, text: str) -> bool:
     """Whether the line may leave the ingredients: a real food must never disappear as a heading or a remark."""
     if answer.kind not in ("heading", "note") or answer.foods:
         return False
-    looks_like_one = answer.kind == "heading" and (
-        text.endswith(":") or (_FOR.match(text) and ":" not in text and not _numbers(text))
-    )
-    return bool(looks_like_one) or not (named_allergens(text) or broken_diets(text))
+    # "For the peanut sauce:", but not "peanut butter or tahini:"
+    is_for = answer.kind == "heading" and _FOR.match(text) and ":" not in text.removesuffix(":") and not _numbers(text)
+    return bool(is_for) or not (named_allergens(text) or broken_diets(text))
 
 
 class IngredientLineWorker:
@@ -133,6 +138,7 @@ class IngredientLineWorker:
         self.provider_resolver = provider_resolver
         self.should_stop = should_stop
         self.ai = StrictAI(session, http_client=http_client, should_stop=should_stop)
+        self.asked = False  # whether the AI has seen the line
 
     def _open_lines(self) -> sa.Select:
         """Lines without a food that the free rules have already tried and that the AI has not read."""
@@ -186,8 +192,11 @@ class IngredientLineWorker:
         ]
         return open_ids[:limit]
 
-    def _load(self, line_id: int):
-        return self.session.execute(self._open_lines().where(RecipeIngredientModel.id == line_id)).one_or_none()
+    def _load(self, line_id: int, *, lock: bool = False):
+        query = self._open_lines().where(RecipeIngredientModel.id == line_id)
+        if lock:
+            query = query.with_for_update(of=RecipeIngredientModel)
+        return self.session.execute(query).one_or_none()
 
     async def read(self, line_id: int) -> bool:
         """Raises OpenAIRequestRejected when the daily limit is spent: the line waits for the next day."""
@@ -207,11 +216,13 @@ class IngredientLineWorker:
             provider=provider,
             max_output_tokens=MAX_OUTPUT_TOKENS,
         )
+        self.asked = True
 
         self.session.expire_all()
         # The network call took time: a person may have changed or removed the line meanwhile.
-        found = self._load(line_id)
+        found = self._load(line_id, lock=True)
         if found is None or line_text(found[0]) != text:
+            self.session.rollback()
             return False
         row, group_id, work = found
         recipe = self.session.get(RecipeModel, row.recipe_id)
@@ -221,9 +232,10 @@ class IngredientLineWorker:
             self.session.delete(work)
         elif work is not None:
             work.result = {"reason": "line_unclear", "lineSha256": sha256(text.encode()).hexdigest()}
-        self.session.commit()
         if done:
-            self._record_revision(recipe)
+            self.session.flush()
+            self._record_revision(recipe)  # it commits the line and the revision together
+        self.session.commit()
         return done
 
     def _link(self, row: RecipeIngredientModel, group_id, answer: IngredientLineAnswer, text: str) -> bool:
@@ -231,27 +243,38 @@ class IngredientLineWorker:
         if not names:
             return False
         service = IngredientStructureService(self.session, group_id, get_locale_provider())
-        food = self._food(service, names, " or " if answer.kind == "choice" else " and ")
+        joint = " or " if answer.kind == "choice" else " and "
+        if service.hides_an_allergen(text, text, IngredientFoodCreate(name=joint.join(names))):
+            return False
+        food = self._food(service, names, joint)
         if food is None:
             return False
         row.food_id = food.id
         if row.unit_id is None and not row.quantity:
             unit = service.matcher.lookup_unit(answer.unit) if answer.unit else None
-            # An amount the text does not give, or a unit Mealie does not know, would be a wrong amount.
-            if (
-                answer.quantity
-                and round(answer.quantity, 3) in (_numbers(text) or {1.0})
-                and (unit is not None or not answer.unit)
-            ):
+            # An amount or a unit that the text does not give, or that Mealie does not know, would be a wrong amount.
+            has_unit = unit is not None and self._names_unit(service, unit, text)
+            numbers = _numbers(text) or ({1.0} if has_unit else set())  # "a pinch of salt or pepper"
+            if answer.quantity and round(answer.quantity, 3) in numbers and (has_unit or not answer.unit):
                 row.quantity, row.unit_id = answer.quantity, unit.id if unit is not None else None
         row.original_text = text
         return True
 
     @staticmethod
+    def _names_unit(service: IngredientStructureService, unit: IngredientUnitOut, text: str) -> bool:
+        """Whether an English line says this unit; the units of other alphabets are translated."""
+        if _OTHER_ALPHABET.search(text.lower()):
+            return True
+        words = _WORD.findall(text)
+        said = [
+            service.matcher.lookup_unit(name) for name in (*words, *map(" ".join, zip(words, words[1:], strict=False)))
+        ]
+        return any(other is not None and other.id == unit.id for other in said)
+
+    @staticmethod
     def _food(service: IngredientStructureService, names: list[str], joint: str) -> IngredientFoodOut | None:
         """One shared food for the whole line; the same foods in another order are the same food."""
-        orders = [names, [*names[1:], names[0]], names[::-1]] if len(names) > 1 else [names]
-        for order in orders:
+        for order in permutations(names):
             taken, food = service.matcher.lookup_food(joint.join(order))
             if taken:
                 return food
@@ -261,22 +284,31 @@ class IngredientLineWorker:
         """Move a heading to the line below and a remark to the nearest ingredient; the row itself goes."""
         if not has_no_food(answer, text):
             return False
+        service = IngredientStructureService(self.session, recipe.group_id, get_locale_provider())
+        if service.names_an_allergen(text):
+            return False
         lines = recipe.recipe_ingredient
         place = lines.index(row)
         below = lines[place + 1] if place + 1 < len(lines) else None
         title, words = (row.title or "").strip(), text
         if answer.kind == "heading" and below is not None:
             title, words = " / ".join(part for part in (title, text) if part), ""
+        foods = [line for line in [*lines[:place][::-1], *lines[place + 1 :]] if line.food_id is not None]
+        if words and not foods:
+            return False
         if title and below is not None:
             below.title = " / ".join(part for part in (title, (below.title or "").strip()) if part)
         if words:
-            foods = [line for line in [*lines[:place][::-1], *lines[place + 1 :]] if line.food_id is not None]
-            if not foods:
-                return False
             foods[0].note = ", ".join(part for part in ((foods[0].note or "").strip(), words) if part)
         if row.reference_id is not None:
             self.session.execute(
-                sa.delete(RecipeIngredientRefLink).where(RecipeIngredientRefLink.reference_id == row.reference_id)
+                sa.delete(RecipeIngredientRefLink).where(
+                    RecipeIngredientRefLink.reference_id == row.reference_id,
+                    # The id comes from the client: another recipe may have the same one.
+                    RecipeIngredientRefLink.instruction_id.in_(
+                        sa.select(RecipeInstruction.id).where(RecipeInstruction.recipe_id == recipe.id)
+                    ),
+                )
             )
         lines.remove(row)  # the list numbers its positions again
         return True

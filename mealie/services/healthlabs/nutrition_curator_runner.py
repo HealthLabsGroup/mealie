@@ -230,8 +230,10 @@ async def _line_loop(http_client: httpx2.AsyncClient) -> None:
     answered: set[int] = set()
 
     async def read(session: Session, line_id: int) -> bool:
-        done = await worker(session).read(line_id)
-        answered.add(line_id)
+        reader = worker(session)
+        done = await reader.read(line_id)
+        if reader.asked:  # not when the provider was gone: the line is still unread
+            answered.add(line_id)
         return done
 
     await _once_loop(lambda session, skip: worker(session).line_ids(skip=skip | answered), read, "Ingredient line read")

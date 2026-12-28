@@ -1,12 +1,15 @@
 """New foods get allergens and diets by themselves; written rules check the AI (NUT-16.2, NUT-16.11)."""
 
 import asyncio
+from threading import Thread
 from uuid import uuid4
 
 import pytest
 import sqlalchemy as sa
+from sqlalchemy.orm import Session
 
 from mealie.db.models.healthlabs import HealthLabsNutritionProviderUsage
+from mealie.db.models.recipe import IngredientFoodModel
 from mealie.schema.healthlabs.dietary import HealthLabsAllergen, HealthLabsDiet, HealthLabsFoodDietaryWrite
 from mealie.schema.recipe.recipe_ingredient import IngredientFoodSave, RecipeIngredient
 from mealie.services.healthlabs.food_dietary_service import FoodDietaryService
@@ -101,11 +104,61 @@ def test_nut_16_11_marks_of_a_person_stay(unique_user_fn_scoped, curator_setting
         ],
     )
     user.repos.session.commit()
-    _answer(monkeypatch, user, Calls())
+    calls = Calls()
+    _answer(monkeypatch, user, calls)
 
     assert food.id not in FoodDietaryWorker(user.repos.session).food_ids(limit=1000)
     assert not _run(user, food)
     assert _marks(user, food).source == "person"
+    assert calls == []  # marked after the list was made: no paid question
+
+
+def test_nut_16_11_a_renamed_food_is_marked_again(unique_user_fn_scoped, curator_settings, monkeypatch):
+    user = unique_user_fn_scoped
+    _provider(user)
+    food = _food(user, "oat milk")
+    _answer(monkeypatch, user, Calls(), gluten="contains")
+    assert _run(user, food)
+    assert _marks(user, food).allergens["milk"] == "doesnt_contain"
+
+    user.repos.ingredient_foods.update(food.id, IngredientFoodSave(group_id=user.group_id, name="cream cheese"))
+
+    assert _marks(user, food) is None
+    assert food.id in FoodDietaryWorker(user.repos.session).food_ids(limit=1000)
+    assert _run(user, food)
+    assert _marks(user, food).allergens["milk"] == "depends_on_product"
+    assert _marks(user, food).allergens["gluten"] == "contains"
+
+
+@pytest.mark.parametrize("change", ["rename", "mark"])
+def test_nut_16_11_a_change_during_the_question_wins(unique_user_fn_scoped, curator_settings, monkeypatch, change):
+    user = unique_user_fn_scoped
+    _provider(user)
+    food = _food(user, "zorblat")
+    ask = FoodDietaryWorker._ask
+
+    async def ask_while_a_person_works(self, *args):
+        answer = await ask(self, *args)
+        with Session(user.repos.session.get_bind()) as other:
+            if change == "rename":
+                other.get_one(IngredientFoodModel, food.id).name = "milk"
+            else:
+                marks = HealthLabsFoodDietaryWrite(
+                    food_id=food.id,
+                    allergens=dict.fromkeys(HealthLabsAllergen, "contains"),
+                    diets=dict.fromkeys(HealthLabsDiet, "contains"),
+                    source="person",
+                )
+                FoodDietaryService(other).upsert_many(user.group_id, [marks])
+            other.commit()
+        return answer
+
+    _answer(monkeypatch, user, Calls())
+    monkeypatch.setattr(FoodDietaryWorker, "_ask", ask_while_a_person_works)
+
+    assert not _run(user, food)
+    marks = _marks(user, food)
+    assert marks is None if change == "rename" else marks.source == "person"
 
 
 def test_nut_16_11_waits_when_the_daily_limit_is_spent(unique_user_fn_scoped, curator_settings, monkeypatch):
@@ -138,3 +191,32 @@ def test_nut_16_2_a_rule_that_disagrees_makes_it_possible(unique_user_fn_scoped,
     assert marks.allergens["celery"] == "doesnt_contain"
     assert marks.diets["vegetarian"] == marks.diets["vegan"] == "depends_on_product"
     assert marks.diets["pescatarian"] == "doesnt_contain"
+
+
+def test_nut_16_11_a_rename_while_the_marks_are_saved_wins(unique_user_fn_scoped, curator_settings, monkeypatch):
+    user = unique_user_fn_scoped
+    if user.repos.session.get_bind().dialect.name == "sqlite":
+        pytest.skip("SQLite has a single writer")
+    _provider(user)
+    food = _food(user, "zorblat")
+    _answer(monkeypatch, user, Calls())
+    save = FoodDietaryService.upsert_many
+
+    def rename() -> None:
+        with Session(user.repos.session.get_bind()) as other:
+            other.get_one(IngredientFoodModel, food.id).name = "milk"
+            other.commit()
+
+    person = Thread(target=rename)
+
+    def save_while_a_person_renames(self, *args):
+        person.start()
+        person.join(0.5)  # it can only finish in time when nothing holds the food
+        return save(self, *args)
+
+    monkeypatch.setattr(FoodDietaryService, "upsert_many", save_while_a_person_renames)
+    _run(user, food)
+    person.join(10)
+
+    assert not person.is_alive()
+    assert _marks(user, food) is None

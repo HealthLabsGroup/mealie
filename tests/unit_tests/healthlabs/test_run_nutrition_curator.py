@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import signal
+from collections.abc import Callable
 from contextlib import contextmanager
 from types import SimpleNamespace
 from uuid import uuid4
@@ -9,6 +10,7 @@ from uuid import uuid4
 from mealie.services.healthlabs import nutrition_curator_runner as runner
 from mealie.services.healthlabs.nutrition_curator_worker import NutritionCuratorReport
 from mealie.services.healthlabs.recipe_metadata_worker import RecipeMetadataReport
+from mealie.services.openai.openai import OpenAIRequestRejected
 
 
 class StopEvent:
@@ -427,6 +429,79 @@ def test_nut_16_11_new_foods_are_marked_and_a_failing_one_is_given_up(monkeypatc
     asyncio.run(runner._dietary_loop(object()))
 
     assert asked == [good] + [bad] * runner.MAX_ATTEMPTS
+
+
+def _run_dietary_loop(monkeypatch, pending: Callable, mark: Callable) -> None:
+    """The loop with a worker that lists the foods with `pending` and marks one with `mark`."""
+
+    @contextmanager
+    def session_context():
+        yield object()
+
+    class DietaryWorker:
+        def __init__(self, session, *, should_stop, http_client=None):
+            del session, should_stop, http_client
+
+        def food_ids(self, *, skip):
+            return pending(skip)
+
+        async def mark(self, food_id):
+            return mark(food_id)
+
+    async def no_pause(_seconds):
+        await asyncio.sleep(0)
+
+    monkeypatch.setattr(runner, "get_app_settings", _settings)
+    monkeypatch.setattr(runner, "session_context", session_context)
+    monkeypatch.setattr(runner, "FoodDietaryWorker", DietaryWorker)
+    monkeypatch.setattr(runner, "_metadata_pause", no_pause)
+    asyncio.run(asyncio.wait_for(runner._dietary_loop(object()), 5))
+
+
+def test_nut_16_11_a_food_over_the_daily_limit_does_not_block_the_others(monkeypatch) -> None:
+    stop = StopEvent()
+    monkeypatch.setattr(runner, "STOP", stop)
+    costly, cheap, later = uuid4(), uuid4(), uuid4()
+    marked, asked = set(), []
+
+    def pending(skip):
+        # A page of two, like the real one of twenty: the costly food always comes first.
+        return [item for item in (costly, cheap, later) if item not in marked | skip][:2]
+
+    def mark(food_id):
+        asked.append(food_id)
+        if food_id == costly and asked.count(costly) <= runner.MAX_ATTEMPTS + 1:
+            raise OpenAIRequestRejected
+        marked.add(food_id)
+        if len(marked) == 3:
+            stop.set()
+        return True
+
+    _run_dietary_loop(monkeypatch, pending, mark)
+
+    assert asked[:3] == [costly, cheap, later]  # the same pass goes on
+    assert marked == {costly, cheap, later}  # and the refusals did not count as failures
+
+
+def test_nut_16_11_a_food_renamed_often_is_marked_every_time(monkeypatch) -> None:
+    stop = StopEvent()
+    monkeypatch.setattr(runner, "STOP", stop)
+    food, asked = uuid4(), []
+
+    def pending(skip):
+        if food in skip:
+            stop.set()
+        return [food] if food not in skip else []
+
+    def mark(food_id):
+        asked.append(food_id)
+        if len(asked) == runner.MAX_ATTEMPTS + 2:
+            stop.set()
+        return True
+
+    _run_dietary_loop(monkeypatch, pending, mark)
+
+    assert len(asked) == runner.MAX_ATTEMPTS + 2
 
 
 def test_nut_16_9_the_curator_reads_each_unclear_line_once(monkeypatch) -> None:

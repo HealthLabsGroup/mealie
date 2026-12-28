@@ -56,12 +56,17 @@ def _unit(user: TestUser, name: str, **kwargs):
     return user.repos.ingredient_units.create(IngredientUnitSave(group_id=user.group_id, name=name, **kwargs))
 
 
-def _mark(user: TestUser, food, *contains: HealthLabsAllergen) -> None:
+def _mark(
+    user: TestUser,
+    food,
+    *contains: HealthLabsAllergen,
+    status: HealthLabsDietaryStatus = HealthLabsDietaryStatus.CONTAINS,
+) -> None:
     free = HealthLabsDietaryStatus.DOESNT_CONTAIN
-    marks = dict.fromkeys(HealthLabsAllergen, free) | dict.fromkeys(contains, HealthLabsDietaryStatus.CONTAINS)
+    marks = dict.fromkeys(HealthLabsAllergen, free) | dict.fromkeys(contains, status)
     diets = dict.fromkeys(HealthLabsDiet, free)
     if HealthLabsAllergen.MILK in contains:
-        diets[HealthLabsDiet.VEGAN] = HealthLabsDietaryStatus.CONTAINS
+        diets[HealthLabsDiet.VEGAN] = status
     FoodDietaryService(user.repos.session).upsert_many(
         user.group_id,
         [HealthLabsFoodDietaryWrite(food_id=food.id, allergens=marks, diets=diets, source="rules")],
@@ -390,7 +395,7 @@ def test_nut_16_8_ai_does_not_hide_a_second_food(unique_user_fn_scoped: TestUser
     assert (line.food is not None) is linked
 
 
-def test_nut_16_6_a_line_uses_the_food_list_of_this_moment(unique_user_fn_scoped: TestUser, monkeypatch) -> None:
+def test_nut_16_23_a_line_uses_the_food_list_of_this_moment(unique_user_fn_scoped: TestUser, monkeypatch) -> None:
     """An alias moved to another food while the worker runs: the next line must not get the old food's allergens."""
     user = unique_user_fn_scoped
     _unit(user, "cup")
@@ -419,7 +424,7 @@ def test_nut_16_6_a_line_uses_the_food_list_of_this_moment(unique_user_fn_scoped
     assert [linked[line_id] for line_id in read] == [drink.id, dairy.id]
 
 
-def test_nut_16_6_the_food_list_is_read_once_while_it_stays_the_same(
+def test_nut_16_23_the_food_list_is_read_once_while_it_stays_the_same(
     unique_user_fn_scoped: TestUser, monkeypatch
 ) -> None:
     user = unique_user_fn_scoped
@@ -483,7 +488,7 @@ def test_nut_16_7_backfill_keeps_an_amount_that_the_text_does_not_repeat(unique_
         "1 cup oats, plus pesto",
     ],
 )
-def test_nut_16_1_line_that_names_another_allergen_stays_text(unique_user_fn_scoped: TestUser, text: str) -> None:
+def test_nut_16_18_line_that_names_another_allergen_stays_text(unique_user_fn_scoped: TestUser, text: str) -> None:
     user = unique_user_fn_scoped
     _unit(user, "cup")
     foods = {name: _food(user, name) for name in ("egg", "oats", "pesto", "rice")}
@@ -498,7 +503,7 @@ def test_nut_16_1_line_that_names_another_allergen_stays_text(unique_user_fn_sco
     assert _food_names(user) == sorted(foods)
 
 
-def test_nut_16_1_line_that_names_another_allergen_adds_no_food(unique_user_fn_scoped: TestUser) -> None:
+def test_nut_16_18_line_that_names_another_allergen_adds_no_food(unique_user_fn_scoped: TestUser) -> None:
     user = unique_user_fn_scoped
     row = _line(user, "2 carrots, fried in butter")
 
@@ -520,7 +525,7 @@ def test_nut_16_1_line_that_names_another_allergen_adds_no_food(unique_user_fn_s
         ("1 cup борошна", "flour"),
     ],
 )
-def test_nut_16_6_plain_notes_still_settle(unique_user_fn_scoped: TestUser, text: str, food: str) -> None:
+def test_nut_16_18_plain_notes_still_settle(unique_user_fn_scoped: TestUser, text: str, food: str) -> None:
     user = unique_user_fn_scoped
     _unit(user, "cup")
     foods = {name: _food(user, name) for name in ("butter", "oats", "pesto", "salt")}
@@ -537,7 +542,7 @@ def test_nut_16_6_plain_notes_still_settle(unique_user_fn_scoped: TestUser, text
 @pytest.mark.parametrize(
     ("text", "linked"), [("1 egg, beaten in milk", False), ("1 egg and pesto", False), ("1 egg, beaten", True)]
 )
-def test_nut_16_1_a_choice_of_the_curator_does_not_hide_an_allergen(
+def test_nut_16_18_a_choice_of_the_curator_does_not_hide_an_allergen(
     unique_user_fn_scoped: TestUser, text: str, linked: bool
 ) -> None:
     user = unique_user_fn_scoped
@@ -546,6 +551,69 @@ def test_nut_16_1_a_choice_of_the_curator_does_not_hide_an_allergen(
     row = _line(user, text)
 
     selected = _service(user).apply_selected(row, quantity=1, food_id=egg.id, unit_id=piece.id, expected_input=text)
+    user.repos.session.commit()
 
     assert selected is linked
     assert (row.food_id is not None) is linked
+
+
+def test_nut_16_18_a_possible_allergen_of_the_other_food_counts(unique_user_fn_scoped: TestUser) -> None:
+    user = unique_user_fn_scoped
+    _unit(user, "cup")
+    oats, pesto = _food(user, "oats"), _food(user, "pesto")
+    _mark(user, oats)
+    _mark(user, pesto, HealthLabsAllergen.MILK, status=HealthLabsDietaryStatus.DEPENDS_ON_PRODUCT)
+    held = RecipeIngredient(original_text="1 cup oats, plus pesto", quantity=None)
+    assert not _service(user).structure(held)
+
+    _mark(user, pesto)
+    assert _service(user).structure(held)
+    assert held.food is not None and held.food.id == oats.id
+
+
+def test_nut_16_18_two_foods_of_one_name_hold_the_line(unique_user_fn_scoped: TestUser) -> None:
+    user = unique_user_fn_scoped
+    _unit(user, "cup")
+    for name in ("oats", "green sauce", "red sauce"):
+        aliases = [IngredientFoodAliasCreate(name="pesto")] if name != "oats" else []
+        _mark(user, _food(user, name, aliases=aliases))
+
+    assert not _service(user).structure(RecipeIngredient(original_text="1 cup oats, plus pesto", quantity=None))
+
+
+@pytest.mark.parametrize("text", ["1 cup oats", "2 oats", "oats"])  # by exact names, by the parser, the whole line
+@pytest.mark.parametrize("note", ["plus pesto", "with butter", "rinsed"])
+def test_nut_16_18_the_note_of_a_person_is_read_too(unique_user_fn_scoped: TestUser, text: str, note: str) -> None:
+    user = unique_user_fn_scoped
+    cup, oats, pesto = _unit(user, "cup"), _food(user, "oats"), _food(user, "pesto")
+    _mark(user, oats)
+    _mark(user, pesto, HealthLabsAllergen.MILK)
+    row = _line(user, text)
+    row.note = note
+    user.repos.session.commit()
+    line = RecipeIngredient(original_text=text, note=note, quantity=None)
+
+    assert _service(user).structure(line) is (note == "rinsed")
+    selected = _service(user).apply_selected(row, quantity=1, food_id=oats.id, unit_id=cup.id, expected_input=text)
+    user.repos.session.commit()
+    assert selected is (note == "rinsed")
+
+
+def test_nut_16_18_a_word_of_an_alias_may_be_another_food(unique_user_fn_scoped: TestUser) -> None:
+    user = unique_user_fn_scoped
+    _unit(user, "cup")
+    mix = _food(user, "plain mix", aliases=[IngredientFoodAliasCreate(name="quark mix")])
+    _mark(user, mix)
+    _mark(user, _food(user, "quark"), HealthLabsAllergen.MILK)
+
+    assert not _service(user).structure(RecipeIngredient(original_text="1 cup plain mix, quark", quantity=None))
+
+
+def test_nut_16_18_the_longest_name_is_the_other_food(unique_user_fn_scoped: TestUser) -> None:
+    user = unique_user_fn_scoped
+    _unit(user, "cup")
+    _mark(user, _food(user, "rice"))
+    _mark(user, _food(user, "quark"), HealthLabsAllergen.MILK)
+    _mark(user, _food(user, "quark fruit"))  # a plant
+
+    assert _service(user).structure(RecipeIngredient(original_text="1 cup rice, plus quark fruit", quantity=None))

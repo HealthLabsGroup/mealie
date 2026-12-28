@@ -15,6 +15,7 @@ from mealie.repos.repository_factory import AllRepositories
 from mealie.schema.healthlabs.dietary import (
     HealthLabsAllergen,
     HealthLabsDiet,
+    HealthLabsDietary,
     HealthLabsDietaryStatus,
     HealthLabsFoodDietaryOut,
     HealthLabsFoodDietaryWrite,
@@ -151,7 +152,7 @@ def test_nut_16_12_a_choice_counts_every_food_in_it(
     assert (allergens["milk"], allergens["eggs"]) == ("depends_on_product", "doesnt_contain")
 
 
-def test_nut_16_1_recipe_is_not_free_of_an_allergen_that_a_line_names(
+def test_nut_16_19_recipe_is_not_free_of_an_allergen_that_a_line_names(
     api_client: TestClient, healthlabs_provision: Callable, unfiltered_database: AllRepositories
 ) -> None:
     """Also for a line that was linked before, or by a person."""
@@ -178,7 +179,7 @@ def test_nut_16_1_recipe_is_not_free_of_an_allergen_that_a_line_names(
     assert result["ingredients"][0]["dietary"]["allergens"]["milk"] == "doesnt_contain"
 
 
-def test_nut_16_1_another_line_with_the_allergen_answers_for_the_recipe(
+def test_nut_16_19_another_line_with_the_allergen_answers_for_the_recipe(
     api_client: TestClient, healthlabs_provision: Callable, unfiltered_database: AllRepositories
 ) -> None:
     identity, headers = healthlabs_provision()
@@ -196,6 +197,64 @@ def test_nut_16_1_another_line_with_the_allergen_answers_for_the_recipe(
 
     assert allergens["milk"] == "contains"
     assert set(allergens.values()) == {"contains", "doesnt_contain"}
+
+
+def _linked(api_client, headers, database, identity, text: str) -> tuple[dict, UUID]:
+    """A recipe with one line that is linked to rice, which is free of everything."""
+    recipe = _create(api_client, headers, [{"quantity": 1, "food": {"name": "rice"}, "originalText": text}])
+    group_id = _group_id(database, identity)
+    _mark(database, group_id, UUID(recipe["ingredients"][0]["food"]["id"]))
+    return recipe, group_id
+
+
+@pytest.mark.parametrize("status", [CONTAINS, HealthLabsDietaryStatus.DEPENDS_ON_PRODUCT])
+def test_nut_16_19_the_marks_of_another_food_in_a_linked_line_count(
+    api_client: TestClient, healthlabs_provision: Callable, unfiltered_database: AllRepositories, status
+) -> None:
+    identity, headers = healthlabs_provision()
+    recipe, group_id = _linked(api_client, headers, unfiltered_database, identity, "1 cup rice, plus zorblat")
+    foods = AllRepositories(unfiltered_database.session, group_id=group_id, household_id=None).ingredient_foods
+    assert _read(api_client, headers, recipe)["dietary"]["allergens"]["milk"] == "doesnt_contain"
+
+    zorblat = foods.create(IngredientFoodSave(group_id=group_id, name="Zorblat"))
+    _mark(unfiltered_database, group_id, zorblat.id, milk=status)
+
+    allergens = _read(api_client, headers, recipe)["dietary"]["allergens"]
+    assert [key for key, value in allergens.items() if value == "couldnt_check"] == ["milk"]
+
+    _mark(unfiltered_database, group_id, zorblat.id)  # new marks count at once
+    assert _read(api_client, headers, recipe)["dietary"]["allergens"]["milk"] == "doesnt_contain"
+
+
+def test_nut_16_19_a_food_of_another_group_says_nothing(
+    api_client: TestClient, healthlabs_provision: Callable, unfiltered_database: AllRepositories, unique_user: TestUser
+) -> None:
+    identity, headers = healthlabs_provision()
+    recipe, _ = _linked(api_client, headers, unfiltered_database, identity, "1 cup rice, plus qworblat")
+    other = unique_user.repos.ingredient_foods.create(
+        IngredientFoodSave(group_id=unique_user.group_id, name="qworblat")
+    )
+    _mark(unfiltered_database, UUID(str(unique_user.group_id)), other.id, milk=CONTAINS)
+
+    assert _read(api_client, headers, recipe)["dietary"]["allergens"]["milk"] == "doesnt_contain"
+
+
+def test_nut_16_19_an_unchecked_name_is_stronger_than_a_possible_one() -> None:
+    marks = dict.fromkeys(HealthLabsAllergen, FREE)
+    diets = dict.fromkeys(HealthLabsDiet, FREE)
+    possible = HealthLabsDietary(
+        allergens={
+            **marks,
+            HealthLabsAllergen.MILK: HealthLabsDietaryStatus.DEPENDS_ON_PRODUCT,
+            HealthLabsAllergen.EGGS: CONTAINS,
+        },
+        diets=diets,
+    )
+
+    combined = FoodDietaryService.combine([possible], {HealthLabsAllergen.MILK, HealthLabsAllergen.EGGS})
+
+    assert combined.allergens[HealthLabsAllergen.MILK] == "couldnt_check"
+    assert combined.allergens[HealthLabsAllergen.EGGS] == "contains"
 
 
 def test_nut_16_13_a_heading_over_a_line_is_not_an_ingredient(
@@ -311,7 +370,7 @@ def _marks_of(database: AllRepositories, food_id: UUID) -> HealthLabsFoodDietary
 
 
 @pytest.mark.parametrize("source", ["ai:test/model-v1", "person"])
-def test_nut_16_1_a_renamed_food_is_unchecked(
+def test_nut_16_20_a_renamed_food_is_unchecked(
     api_client: TestClient, unique_user_fn_scoped: TestUser, source: str
 ) -> None:
     """The marks belong to the old name, whoever gave them: "oat milk" has no milk, "milk" has."""
@@ -335,7 +394,7 @@ def test_nut_16_1_a_renamed_food_is_unchecked(
     assert _marks_of(user.repos, food.id) is None
 
 
-def test_nut_16_1_every_way_to_rename_a_food_drops_its_marks(unique_user_fn_scoped: TestUser) -> None:
+def test_nut_16_20_every_way_to_rename_a_food_drops_its_marks(unique_user_fn_scoped: TestUser) -> None:
     user = unique_user_fn_scoped
     repo, session = user.repos.ingredient_foods, user.repos.session
     food = repo.create(IngredientFoodSave(group_id=user.group_id, name="oat milk"))
@@ -357,7 +416,7 @@ def test_nut_16_1_every_way_to_rename_a_food_drops_its_marks(unique_user_fn_scop
         assert _marks_of(user.repos, food.id) is None, number
 
 
-def test_nut_16_1_a_rename_that_fails_keeps_the_marks(unique_user_fn_scoped: TestUser) -> None:
+def test_nut_16_20_a_rename_that_fails_keeps_the_marks(unique_user_fn_scoped: TestUser) -> None:
     user = unique_user_fn_scoped
     food = user.repos.ingredient_foods.create(IngredientFoodSave(group_id=user.group_id, name="oat milk"))
     _mark(user.repos, user.group_id, food.id)
@@ -370,7 +429,7 @@ def test_nut_16_1_a_rename_that_fails_keeps_the_marks(unique_user_fn_scoped: Tes
     assert _marks_of(user.repos, food.id) is not None
 
 
-def test_nut_16_1_a_merge_keeps_the_more_careful_mark(unique_user_fn_scoped: TestUser) -> None:
+def test_nut_16_21_a_merge_keeps_the_more_careful_mark(unique_user_fn_scoped: TestUser) -> None:
     """The recipes of the merged food move over, so what it contained must not become "doesn't contain"."""
     user = unique_user_fn_scoped
     possible, unknown = HealthLabsDietaryStatus.DEPENDS_ON_PRODUCT, HealthLabsDietaryStatus.COULDNT_CHECK
@@ -395,7 +454,7 @@ def test_nut_16_1_a_merge_keeps_the_more_careful_mark(unique_user_fn_scoped: Tes
 
 
 @pytest.mark.parametrize("marked", ["source", "target"])
-def test_nut_16_1_a_merge_with_an_unchecked_food_adds_no_marks(unique_user_fn_scoped: TestUser, marked: str) -> None:
+def test_nut_16_21_a_merge_with_an_unchecked_food_adds_no_marks(unique_user_fn_scoped: TestUser, marked: str) -> None:
     user = unique_user_fn_scoped
     foods = {
         name: user.repos.ingredient_foods.create(IngredientFoodSave(group_id=user.group_id, name=name))

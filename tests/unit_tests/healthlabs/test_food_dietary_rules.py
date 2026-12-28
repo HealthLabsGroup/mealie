@@ -1,10 +1,19 @@
+import re
+from itertools import product
 from time import perf_counter
 
 import pytest
 
 from mealie.schema.healthlabs.dietary import HealthLabsAllergen as A
 from mealie.schema.healthlabs.dietary import HealthLabsDiet as D
+from mealie.services.healthlabs import (
+    food_dietary_rules,
+    food_names,
+    ingredient_line_worker,
+    ingredient_structure_service,
+)
 from mealie.services.healthlabs.food_dietary_rules import broken_diets, named_allergens
+from mealie.services.healthlabs.food_names import foods_in, remark_of
 
 
 @pytest.mark.parametrize(
@@ -222,6 +231,8 @@ def test_nut_16_2_rules_on_names_from_real_recipes(name: str, expected: set[A]) 
         ("яйцо куриное", {D.VEGAN}),
         ("яйца перепелиные или куриные", {D.VEGAN}),
         ("яйца вареные и куриное филе", set(D)),
+        ("яйца перепелиные или куриное филе", set(D)),
+        ("яйцо куриное филе", set(D)),
         ("яйцо, куриное филе", set(D)),
         ("lamb’s lettuce", set()),
         ("half and half", {D.VEGAN}),
@@ -231,7 +242,71 @@ def test_nut_16_2_diets_of_names_from_real_recipes(name: str, expected: set[D]) 
     assert broken_diets(name) == expected
 
 
-def test_nut_16_2_a_long_word_is_read_in_a_moment() -> None:
-    started = perf_counter()
-    named_allergens("миндал" * 8000)
-    assert perf_counter() - started < 1
+@pytest.mark.parametrize(
+    ("remark", "foods"),
+    [
+        ("halved, seeds removed", []),
+        ("white and green parts separated", []),
+        ("cut into strips with a vegetable peeler", []),
+        ("for the pesto", []),
+        ("plus seeds", ["seeds"]),
+        ("plus pesto for greasing", ["pesto"]),
+        ("seeds removed, plus green pesto", ["pesto"]),
+        ("with pesto sauce", ["pesto sauce"]),
+        ("plus green curry paste", ["green curry paste"]),
+        ("without pesto", []),
+        ("without pesto, plus butter", ["butter"]),
+        ("plus almond milk chocolate", ["almond milk", "milk chocolate"]),
+        ("plus butter beans", ["butter beans"]),
+    ],
+)
+def test_nut_16_18_other_foods_of_a_remark(remark: str, foods: list[str]) -> None:
+    known = {
+        "seeds",
+        "green",
+        "greens",
+        "vegetable",
+        "pesto",
+        "pesto sauce",
+        "green curry paste",
+        "almond milk",
+        "milk",
+    }
+    known |= {"milk chocolate", "butter", "butter beans"}
+    assert foods_in(remark, ["red chilli"], lambda name: name if name in known else None) == foods
+
+
+_BLOCKS = [
+    "миндал", "рисовая или ", "рисовая, ", "из рисовая и ", "из зеленой ", "мука рисовая или ",
+    "мука (рисовая, ", "молоко из ", "грецк", "волоськ", "мускатн", "кедров", "курин", "льнян", "кокосов",
+    "рисов", "стеклян", "вегетариан", "яйца перепелиные или ", "яйцо курин", "яйц", "plain or ", "white and ",
+    "regular/", "cow ", "обычная или ", "vegan, ", "vegan and ", ", vegan ", ",", " ", "half and ", "half",
+    "coconut ", "almond milk ", "rice ", "butter ", "egg alternative ", "alternative to ", "100% buckwheat ",
+    "nut ", "a", "for ", "для ", "1", "'", "-", "or ", "/", "seeds and ", "green ", "remove the ",
+]  # fmt: skip
+_ENDS = ["", "обычная", " или обычная", "x!", ", обычное", "куриное филе", "milk", " free"]
+
+
+def _patterns() -> list[re.Pattern[str]]:
+    found = []
+    for module in (food_dietary_rules, food_names, ingredient_structure_service, ingredient_line_worker):
+        for value in vars(module).values():
+            values = value.values() if isinstance(value, dict) else [value]
+            found += [pattern for pattern in values if isinstance(pattern, re.Pattern)]
+    return found
+
+
+def test_nut_16_2_no_text_keeps_the_rules_busy() -> None:
+    """The texts of recipe lines come from people, and every read of a recipe runs the rules over them."""
+    patterns = _patterns()
+    assert len(patterns) > 40
+    for size in (250, 4000):  # the short ones first: a pattern that explodes fails here and does not hang
+        for start, block, end in product(("", "мука "), _BLOCKS, _ENDS):
+            text = start + (block * size)[:size] + end
+            for pattern in patterns:
+                began = perf_counter()
+                pattern.sub(" ", text)
+                assert perf_counter() - began < 0.5, (pattern.pattern[:60], start, block, end, size)
+        began = perf_counter()
+        named_allergens(text), broken_diets(text), foods_in(text, [], lambda name: None), remark_of(text)
+        assert perf_counter() - began < 0.5

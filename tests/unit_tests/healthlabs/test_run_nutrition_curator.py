@@ -463,7 +463,7 @@ def _run_dietary_loop(monkeypatch, pending: Callable, mark: Callable) -> None:
     asyncio.run(asyncio.wait_for(runner._dietary_loop(object()), 5))
 
 
-def test_nut_16_11_a_food_over_the_daily_limit_does_not_block_the_others(monkeypatch) -> None:
+def test_nut_16_22_a_food_over_the_daily_limit_does_not_block_the_others(monkeypatch) -> None:
     stop = StopEvent()
     monkeypatch.setattr(runner, "STOP", stop)
     costly, cheap, later = uuid4(), uuid4(), uuid4()
@@ -488,7 +488,7 @@ def test_nut_16_11_a_food_over_the_daily_limit_does_not_block_the_others(monkeyp
     assert marked == {costly, cheap, later}  # and the refusals did not count as failures
 
 
-def test_nut_16_11_a_food_renamed_often_is_marked_every_time(monkeypatch) -> None:
+def test_nut_16_20_a_food_renamed_often_is_marked_every_time(monkeypatch) -> None:
     stop = StopEvent()
     monkeypatch.setattr(runner, "STOP", stop)
     food, asked = uuid4(), []

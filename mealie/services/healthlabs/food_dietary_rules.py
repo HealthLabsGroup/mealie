@@ -17,12 +17,12 @@ _LOOKALIKES = re.compile(
     r"butter ?beans?|butternut|butterhead|buttercup|cream of tartar|creamed corn|oyster mushrooms?|milk thistle|golden milk|"
     r"fish mint|eggplant|crab ?apple|beef tomato(?:es)?|lamb['’]?s lettuce|(?:chicken|duck|quail|goose) (?=eggs?)|"
     # not buckwheat or soba noodles: most of them have wheat flour in them
-    r"(?:rice|glass|konjac)(?: vermicelli)? noodles?|100 ?% buckwheat(?: soba)? noodles|(?:рисов|стеклян|склян)\w* (?:лапш|локшин)\w*|"
+    r"(?:rice|glass|konjac)(?: vermicelli)? noodles?|100 ?% buckwheat(?: soba)? noodles|\b(?:рисов|стеклян|склян)\w* (?:лапш|локшин)\w*|"
     r"pasta (?:sauce|water)|water chestnuts?|nutmeg|"
     r"hamburger (?=buns?|rolls?|pickles?)|gelatine?[- ]free|"
     r"(?:flax|chia|linseed) ?(?:seed )?eggs?|egg[- ]sized|(?:egg|milk|yogh?urt) alternatives?|egg replacers?|"
-    r"alternative to (?:milk|eggs?)|(?:льнян\w+|чиа) яйц\w*|кокосов\w+ манн\w*|"
-    r"мускатн\w+ (?:орех|горіх)\w*|кедров\w+ (?:орех|горіх)\w*|курин\w+ (?=яйц|яиц|яєц)",
+    r"alternative to (?:milk|eggs?)|\b(?:льнян\w+|чиа) яйц\w*|\bкокосов\w+ манн\w*|"
+    r"\bмускатн\w+ (?:орех|горіх)\w*|\bкедров\w+ (?:орех|горіх)\w*|\bкурин\w+ (?=яйц|яиц|яєц)",
     re.IGNORECASE,
 )
 # "almond milk" names almonds, and its milk is not milk: only the first word stays.
@@ -45,13 +45,14 @@ _PLANT_VERSION_CYRILLIC = re.compile(
 _PLANT_SOURCE = rf"(?:из |з )?(?:(?:зел[её]н|зелен|ч[её]рн|чорн|бел|біл)\w+ )?(?:{_PLANT_WORD}|(?:греч|кунжут|пшен(?!и)|пшон|рис)\w*|нута?)"
 _JOINT = r"(?: (?:или|либо|або|чи|и|та) |, ?)"
 _PLANT_AFTER_NOUN = re.compile(
-    rf"\b(?:мук[аиіуо]й?|борошн\w*|молок\w*) \(?({_PLANT_SOURCE}(?:{_JOINT}{_PLANT_SOURCE})*)\b(?! (?:или|либо|або|чи|и|та)\b)(?!, (?:обыч|звичайн))",
+    # (?>...): each source is read in one way only, or a long list would be tried in 2^n ways
+    rf"\b(?:мук[аиіуо]й?|борошн\w*|молок\w*) \(?((?>{_PLANT_SOURCE})(?:{_JOINT}(?>{_PLANT_SOURCE}))*)\b(?! (?:или|либо|або|чи|и|та)\b)(?!, (?:обыч|звичайн))",
     re.IGNORECASE,
 )
 # "cashew cheese"; "яйцо куриное" is an egg and no chicken
 _NUT_CHEESE = re.compile(r"\b(cashew|almond) cheese\b", re.IGNORECASE)
 _HEN_EGG = re.compile(
-    r"\b((?:яйц|яиц|яєц|яєч)\w*(?: перепел\w+ (?:или|або|чи|и|та))?) кур(?:ин|яч)\w+(?! (?:фил|філ|груд|бедр|стегн|фарш|бульон|мяс|м.яс))",
+    r"\b((?:яйц|яиц|яєц|яєч)\w*(?: перепел\w+ (?:или|або|чи|и|та))?) кур(?:ин|яч)\w+\b(?! (?:фил|філ|груд|бедр|стегн|фарш|бульон|мяс|м.яс))",
     re.IGNORECASE,
 )
 _HALF_AND_HALF = re.compile(r"\bhalf(?: and |-and-| ?& ?| ?n ?)half\b", re.IGNORECASE)
@@ -100,7 +101,7 @@ _NAMES = {
     A.MOLLUSCS: r"mussel|\bclams?\b|squid|octopus|scallop|oyster|calamari|shell ?fish|мидии|мидий|мідії|кальмар|осьминог|восьминіг|устриц|гребеш",
     A.PEANUTS: r"peanut|groundnut|арахис|арахіс",
     A.TREE_NUTS: r"almond|cashew|walnut|hazelnut|\bpecan|pistachio|macadamia|brazil nut|marzipan|praline|\bmixed nuts|"
-    r"миндал|мигдал|кешью|кеш'ю|грецк\w+ орех|волоськ\w+ горіх|фундук|\bпекан|фисташ|фісташ",
+    r"миндал|мигдал|кешью|кеш'ю|\bгрецк\w+ орех|\bволоськ\w+ горіх|фундук|\bпекан|фисташ|фісташ",
     A.SOY: r"\bsoy|tofu|edamame|tempeh|\bmiso\b|tamari\b|teriyaki|\bсоев|\bсоя|\bсоє|тофу|\bтемпе(?!р)|эдамаме",
     A.SESAME: r"sesame|tahini|hou?mm?ous|\bhummus|dukkah|за.?атар|za.?atar|кунжут|тахин|тахін|хумус",
     A.CELERY: r"celery|celeriac|сельдере|селер",

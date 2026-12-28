@@ -12,9 +12,10 @@ from httpx2 import AsyncClient
 from pydantic import create_model
 from sqlalchemy.orm import Session
 
+from mealie.db.models._model_utils.datetime import get_utc_now
 from mealie.db.models.group.ai_providers import AIProvider, AIProviderSettings
-from mealie.db.models.healthlabs import HealthLabsFoodDietary
-from mealie.db.models.recipe import IngredientFoodModel, RecipeIngredientModel
+from mealie.db.models.healthlabs import HealthLabsFoodDietary, HealthLabsNutritionWork
+from mealie.db.models.recipe import IngredientFoodModel, RecipeIngredientModel, RecipeModel
 from mealie.schema.healthlabs.dietary import (
     HealthLabsAllergen,
     HealthLabsDiet,
@@ -127,8 +128,27 @@ class FoodDietaryWorker:
             self.session.rollback()
             return False
         FoodDietaryService(self.session).upsert_many(group_id, [self._checked(food_id, name, answer, provider.model)])
+        self._retry_lines(group_id, name)
         self.session.commit()
         return True
+
+    def _retry_lines(self, group_id: UUID, name: str) -> None:
+        """Lines for review that name this food may have waited for its marks; the free rules try them again."""
+        work, line = HealthLabsNutritionWork, RecipeIngredientModel
+        named = sa.or_(line.original_text.icontains(name, autoescape=True), line.note.icontains(name, autoescape=True))
+        ids = sa.select(sa.cast(line.id, sa.String)).join(RecipeModel, RecipeModel.id == line.recipe_id)
+        self.session.execute(
+            sa.update(work)
+            .where(
+                work.group_id == group_id,
+                work.kind == "ingredient_structure",
+                work.state == "review_required",
+                work.target_id.in_(ids.where(RecipeModel.group_id == group_id, line.food_id.is_(None), named)),
+            )
+            # The result stays: it tells that the AI has read the line, so nothing is paid twice.
+            .values(state="pending", next_attempt_at=get_utc_now(), attempt_count=0)
+            .execution_options(synchronize_session=False)
+        )
 
     async def _ask(self, name: str, food_id: UUID, group_id: UUID, provider) -> FoodDietaryAnswer | None:
         text = sa.func.coalesce(sa.func.nullif(RecipeIngredientModel.original_text, ""), RecipeIngredientModel.note)

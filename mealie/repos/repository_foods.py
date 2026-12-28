@@ -4,12 +4,14 @@ from pydantic import UUID4
 from sqlalchemy import func, select, update
 from sqlalchemy.orm import joinedload, with_expression
 
+from mealie.db.models.healthlabs import HealthLabsFoodDietary
 from mealie.db.models.household.shopping_list import ShoppingListItem
 from mealie.db.models.recipe.ingredient import (
     IngredientFoodModel,
     RecipeIngredientModel,
     RecipeIngredientSubstitutionModel,
 )
+from mealie.schema.healthlabs.dietary import HealthLabsDietaryStatus
 from mealie.schema.recipe.recipe_ingredient import IngredientFood
 
 from .repository_generic import GroupRepositoryGeneric
@@ -127,6 +129,34 @@ class RepositoryFood(GroupRepositoryGeneric[IngredientFood, IngredientFoodModel]
         if repointed_rows:
             self.session.flush(repointed_rows)
 
+    def _merge_dietary(self, from_food: UUID4, to_food: UUID4) -> None:
+        """
+        Turns "doesn't contain" of the target into "possible" where the merged-away food had the
+        allergen: its recipes move over and must not lose the warning.
+        """
+
+        dietary = {
+            row.ingredient_food_id: row
+            for row in self.session.scalars(
+                select(HealthLabsFoodDietary).where(HealthLabsFoodDietary.ingredient_food_id.in_([from_food, to_food]))
+            )
+        }
+        source, target = dietary.get(from_food), dietary.get(to_food)
+        if source is None or target is None:
+            return
+
+        def careful(old: dict[str, str], kept: dict[str, str]) -> dict[str, str]:
+            warnings = (HealthLabsDietaryStatus.CONTAINS, HealthLabsDietaryStatus.DEPENDS_ON_PRODUCT)
+            return {
+                key: HealthLabsDietaryStatus.DEPENDS_ON_PRODUCT.value
+                if status == HealthLabsDietaryStatus.DOESNT_CONTAIN and old.get(key) in warnings
+                else status
+                for key, status in kept.items()
+            }
+
+        target.allergens = careful(source.allergens, target.allergens)
+        target.diets = careful(source.diets, target.diets)
+
     def merge(self, from_food: UUID4, to_food: UUID4) -> IngredientFood | None:
         from_model = self._get_food(from_food)
         to_model = self._get_food(to_food)
@@ -134,6 +164,7 @@ class RepositoryFood(GroupRepositoryGeneric[IngredientFood, IngredientFoodModel]
         to_model.ingredients += from_model.ingredients
         self._merge_substitutions(from_model, to_model)
         self._merge_recipe_substitutions(from_food, to_food)
+        self._merge_dietary(from_model.id, to_model.id)
 
         # Shopping list items reference the food directly rather than through the ingredients
         # relationship, so they have to be repointed explicitly. Without this the delete below

@@ -9,15 +9,19 @@ from fastapi.testclient import TestClient
 from pydantic import ValidationError
 
 from mealie.db.models.healthlabs import HealthLabsFoodDietary
+from mealie.db.models.recipe import IngredientFoodModel
 from mealie.db.models.users import User
 from mealie.repos.repository_factory import AllRepositories
 from mealie.schema.healthlabs.dietary import (
     HealthLabsAllergen,
     HealthLabsDiet,
     HealthLabsDietaryStatus,
+    HealthLabsFoodDietaryOut,
     HealthLabsFoodDietaryWrite,
 )
+from mealie.schema.recipe import SaveIngredientFood
 from mealie.services.healthlabs.food_dietary_service import FoodDietaryService
+from tests.utils import TestUser
 
 ALLERGENS = {
     "gluten",
@@ -246,3 +250,113 @@ def test_nut_16_3_bulk_upsert_replaces_rows_and_stays_in_its_group(
 def test_nut_16_1_unsupported_marks_are_rejected(values: dict) -> None:
     with pytest.raises(ValidationError):
         HealthLabsFoodDietaryWrite(**{"food_id": uuid4(), "allergens": {}, "diets": {}, "source": "rules", **values})
+
+
+def _mark(database: AllRepositories, group_id: UUID, food_id: UUID, source: str = "rules", **overrides) -> None:
+    item = _checked(str(food_id), **overrides).model_copy(update={"source": source})
+    FoodDietaryService(database.session).upsert_many(group_id, [item])
+    database.session.commit()
+
+
+def _marks_of(database: AllRepositories, food_id: UUID) -> HealthLabsFoodDietaryOut | None:
+    database.session.expire_all()
+    return FoodDietaryService(database.session).get_many([food_id]).get(food_id)
+
+
+@pytest.mark.parametrize("source", ["ai:test/model-v1", "person"])
+def test_nut_16_1_a_renamed_food_is_unchecked(
+    api_client: TestClient, unique_user_fn_scoped: TestUser, source: str
+) -> None:
+    """The marks belong to the old name, whoever gave them: "oat milk" has no milk, "milk" has."""
+    user = unique_user_fn_scoped
+    food = user.repos.ingredient_foods.create(SaveIngredientFood(group_id=user.group_id, name="oat milk"))
+    _mark(user.repos, user.group_id, food.id, source)
+
+    def save(name: str, description: str) -> None:
+        response = api_client.put(
+            f"/api/foods/{food.id}",
+            json={"id": str(food.id), "name": name, "description": description},
+            headers=user.token,
+        )
+        assert response.status_code == 200, response.text
+
+    save("oat milk", "a drink")
+    save("Oat Milk ", "a drink")  # the same food, written another way
+    assert _marks_of(user.repos, food.id) is not None
+
+    save("milk", "a drink")
+    assert _marks_of(user.repos, food.id) is None
+
+
+def test_nut_16_1_every_way_to_rename_a_food_drops_its_marks(unique_user_fn_scoped: TestUser) -> None:
+    user = unique_user_fn_scoped
+    repo, session = user.repos.ingredient_foods, user.repos.session
+    food = repo.create(SaveIngredientFood(group_id=user.group_id, name="oat milk"))
+
+    def rename_in_place(name: str) -> None:
+        model = session.get(IngredientFoodModel, food.id)
+        assert model is not None
+        model.name = name
+        session.commit()
+
+    ways: list[Callable[[str], object]] = [
+        lambda name: repo.patch(food.id, {"group_id": user.group_id, "name": name}),
+        lambda name: repo.update_many([{"id": food.id, "group_id": user.group_id, "name": name}]),
+        rename_in_place,
+    ]
+    for number, rename in enumerate(ways):
+        _mark(user.repos, user.group_id, food.id)
+        rename(f"milk {number}")
+        assert _marks_of(user.repos, food.id) is None, number
+
+
+def test_nut_16_1_a_rename_that_fails_keeps_the_marks(unique_user_fn_scoped: TestUser) -> None:
+    user = unique_user_fn_scoped
+    food = user.repos.ingredient_foods.create(SaveIngredientFood(group_id=user.group_id, name="oat milk"))
+    _mark(user.repos, user.group_id, food.id)
+    model = user.repos.session.get(IngredientFoodModel, food.id)
+    assert model is not None
+    model.name = "milk"
+    user.repos.session.flush()
+    user.repos.session.rollback()
+
+    assert _marks_of(user.repos, food.id) is not None
+
+
+def test_nut_16_1_a_merge_keeps_the_more_careful_mark(unique_user_fn_scoped: TestUser) -> None:
+    """The recipes of the merged food move over, so what it contained must not become "doesn't contain"."""
+    user = unique_user_fn_scoped
+    possible, unknown = HealthLabsDietaryStatus.DEPENDS_ON_PRODUCT, HealthLabsDietaryStatus.COULDNT_CHECK
+    source, target = (
+        user.repos.ingredient_foods.create(SaveIngredientFood(group_id=user.group_id, name=name))
+        for name in ("creamy spread", "spread")
+    )
+    _mark(user.repos, user.group_id, source.id, milk=CONTAINS, soy=possible, eggs=unknown, fish=CONTAINS)
+    _mark(user.repos, user.group_id, target.id, "person", fish=CONTAINS, mustard=CONTAINS)
+
+    user.repos.ingredient_foods.merge(source.id, target.id)
+
+    marks = _marks_of(user.repos, target.id)
+    assert marks is not None
+    assert {key.value: status for key, status in marks.allergens.items() if status is not FREE} == {
+        "milk": possible,
+        "soy": possible,
+        "fish": CONTAINS,
+        "mustard": CONTAINS,
+    }
+    assert marks.source == "person"
+
+
+@pytest.mark.parametrize("marked", ["source", "target"])
+def test_nut_16_1_a_merge_with_an_unchecked_food_adds_no_marks(unique_user_fn_scoped: TestUser, marked: str) -> None:
+    user = unique_user_fn_scoped
+    foods = {
+        name: user.repos.ingredient_foods.create(SaveIngredientFood(group_id=user.group_id, name=name))
+        for name in ("source", "target")
+    }
+    _mark(user.repos, user.group_id, foods[marked].id, milk=CONTAINS)
+
+    user.repos.ingredient_foods.merge(foods["source"].id, foods["target"].id)
+
+    marks = _marks_of(user.repos, foods["target"].id)
+    assert (marks is not None) is (marked == "target")

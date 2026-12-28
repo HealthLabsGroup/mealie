@@ -101,7 +101,10 @@ class FoodDietaryWorker:
 
     async def mark(self, food_id: UUID) -> bool:
         """Raises OpenAIRequestRejected when the daily limit is spent: the food waits for the next day."""
-        food = self.session.get(IngredientFoodModel, food_id)
+        # The list was made a while ago: a person may have marked the food since.
+        food = self.session.scalar(
+            sa.select(IngredientFoodModel).where(IngredientFoodModel.id == food_id, self._unmarked())
+        )
         provider = self.provider_resolver(self.session, food.group_id) if food is not None else None
         if food is None or provider is None:
             return False
@@ -112,10 +115,12 @@ class FoodDietaryWorker:
 
         self.session.expire_all()
         # The network call took time: a person may have marked, renamed or removed the food meanwhile.
+        # The lock keeps the name until the marks are saved; a rename after that drops them.
         current = self.session.scalar(
-            sa.select(IngredientFoodModel).where(IngredientFoodModel.id == food_id, self._unmarked())
+            sa.select(IngredientFoodModel).where(IngredientFoodModel.id == food_id).with_for_update()
         )
-        if current is None or current.name != name:
+        if current is None or current.name != name or FoodDietaryService(self.session).get_many([food_id]):
+            self.session.rollback()
             return False
         FoodDietaryService(self.session).upsert_many(group_id, [self._checked(food_id, name, answer, provider.model)])
         self.session.commit()

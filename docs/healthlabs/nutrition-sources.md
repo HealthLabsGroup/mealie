@@ -133,6 +133,11 @@ uses it reads `couldnt_check` unless another ingredient `contains` the allergen.
 line that is only text counts the same way. None of these ever reads as
 `doesnt_contain`.
 
+Marks belong to the name of the food. A new name (more than another case or spacing)
+drops them, also marks given by a person, and the curator marks the food again. When
+two foods are merged, a `doesnt_contain` of the target becomes `depends_on_product`
+where the merged food had `contains` or `depends_on_product`.
+
 ## Continuous reconciliation
 
 The running service performs the same deterministic checks every five minutes.

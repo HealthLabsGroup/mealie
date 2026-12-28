@@ -175,22 +175,32 @@ async def _once_loop(
     """Ask the AI about one thing at a time. A thing that keeps failing is given up."""
     poll = get_app_settings().HEALTHLABS_NUTRITION_CURATOR_POLL_SECONDS
     attempts: Counter = Counter()
+    over_limit: set = set()
     while not STOP.is_set():
         try:
             given_up = {key for key, count in attempts.items() if count >= MAX_ATTEMPTS}
             with session_context() as session:
-                keys = pending(session, given_up)
+                keys = pending(session, given_up | over_limit)
+            if not keys:
+                over_limit.clear()  # everything else had its turn
+            refused = 0
             for key in keys:
                 if STOP.is_set():
                     return
                 attempts[key] += 1
-                with session_context() as session:
-                    if await work(session, key):
-                        logger.info("%s id=%s", done, key)
-        except OpenAIRequestRejected:
-            # The daily limit is spent: not the thing's fault, it waits.
-            attempts.subtract([key])
-            logger.info("Waiting for the daily limit")
+                try:
+                    with session_context() as session:
+                        if await work(session, key):
+                            del attempts[key]  # a renamed food comes back and is no failure
+                            logger.info("%s id=%s", done, key)
+                except OpenAIRequestRejected:
+                    # More than what is left of the daily limit: not the thing's fault. It waits, and a
+                    # cheaper one may still fit.
+                    attempts[key] -= 1
+                    over_limit.add(key)
+                    refused += 1
+            if refused:
+                logger.info("Waiting for the daily limit count=%s", refused)
         except Exception as exc:
             logger.error("AI task failed task=%s error_type=%s", done, type(exc).__name__)
         await _metadata_pause(poll)

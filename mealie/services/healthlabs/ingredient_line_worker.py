@@ -72,6 +72,12 @@ def line_text(row: RecipeIngredientModel) -> str:
     return (row.original_text or "").strip() or (row.note or "").strip()
 
 
+def _own_note(row: RecipeIngredientModel, text: str) -> str:
+    """The note of the line when it says something else than the line."""
+    note = (row.note or "").strip()
+    return note if note != text else ""
+
+
 def _numbers(text: str) -> set[float]:
     plain = "".join(f" {unicodedata.normalize('NFKC', c)} " if unicodedata.category(c) == "No" else c for c in text)
     result: set[float] = set()
@@ -193,10 +199,14 @@ class IngredientLineWorker:
         return open_ids[:limit]
 
     def _load(self, line_id: int, *, lock: bool = False):
-        query = self._open_lines().where(RecipeIngredientModel.id == line_id)
         if lock:
-            query = query.with_for_update(of=RecipeIngredientModel)
-        return self.session.execute(query).one_or_none()
+            # All lines of the recipe: a heading or a remark also changes the line next to it.
+            line = RecipeIngredientModel
+            recipe_id = sa.select(line.recipe_id).where(line.id == line_id).scalar_subquery()
+            self.session.execute(
+                sa.select(line.id).where(line.recipe_id == recipe_id).order_by(line.id).with_for_update()
+            ).all()
+        return self.session.execute(self._open_lines().where(RecipeIngredientModel.id == line_id)).one_or_none()
 
     async def read(self, line_id: int) -> bool:
         """Raises OpenAIRequestRejected when the daily limit is spent: the line waits for the next day."""
@@ -204,7 +214,7 @@ class IngredientLineWorker:
         if found is None:
             return False
         row, group_id, _ = found
-        text = line_text(row)
+        text, note = line_text(row), row.note
         provider = self.provider_resolver(self.session, group_id)
         if provider is None or not text or len(text) > MAX_TEXT:
             return False
@@ -216,14 +226,13 @@ class IngredientLineWorker:
             provider=provider,
             max_output_tokens=MAX_OUTPUT_TOKENS,
         )
-        self.asked = True
-
         self.session.expire_all()
         # The network call took time: a person may have changed or removed the line meanwhile.
         found = self._load(line_id, lock=True)
-        if found is None or line_text(found[0]) != text:
+        if found is None or line_text(found[0]) != text or found[0].note != note:
             self.session.rollback()
-            return False
+            return False  # the answer was about another line, so this one gets its turn again
+        self.asked = True
         row, group_id, work = found
         recipe = self.session.get(RecipeModel, row.recipe_id)
         assert recipe is not None
@@ -244,7 +253,8 @@ class IngredientLineWorker:
             return False
         service = IngredientStructureService(self.session, group_id, get_locale_provider())
         joint = " or " if answer.kind == "choice" else " and "
-        if service.hides_an_allergen(text, text, CreateIngredientFood(name=joint.join(names))):
+        notes = [text, _own_note(row, text)]
+        if service.hides_an_allergen(text, notes, CreateIngredientFood(name=joint.join(names)), parts=names):
             return False
         food = self._food(service, names, joint)
         if food is None:
@@ -285,7 +295,8 @@ class IngredientLineWorker:
         if not has_no_food(answer, text):
             return False
         service = IngredientStructureService(self.session, recipe.group_id, get_locale_provider())
-        if service.names_an_allergen(text):
+        note = _own_note(row, text)
+        if service.names_an_allergen(text) or service.names_an_allergen(note):
             return False
         lines = recipe.recipe_ingredient
         place = lines.index(row)
@@ -293,6 +304,7 @@ class IngredientLineWorker:
         title, words = (row.title or "").strip(), text
         if answer.kind == "heading" and below is not None:
             title, words = " / ".join(part for part in (title, text) if part), ""
+        words = ", ".join(part for part in (words, note) if part)
         foods = [line for line in [*lines[:place][::-1], *lines[place + 1 :]] if line.food_id is not None]
         if words and not foods:
             return False

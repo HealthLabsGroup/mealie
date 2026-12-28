@@ -8,13 +8,15 @@ import pytest
 import sqlalchemy as sa
 from sqlalchemy.orm import Session
 
-from mealie.db.models.healthlabs import HealthLabsNutritionProviderUsage
+from mealie.db.models._model_utils.datetime import get_utc_now
+from mealie.db.models.healthlabs import HealthLabsNutritionProviderUsage, HealthLabsNutritionWork
 from mealie.db.models.recipe import IngredientFoodModel
 from mealie.schema.healthlabs.dietary import HealthLabsAllergen, HealthLabsDiet, HealthLabsFoodDietaryWrite
 from mealie.schema.recipe.recipe_ingredient import RecipeIngredient, SaveIngredientFood
 from mealie.services.healthlabs.food_dietary_service import FoodDietaryService
 from mealie.services.healthlabs.food_dietary_worker import FoodDietaryWorker
 from mealie.services.openai.openai import OpenAIRequestRejected
+from tests.integration_tests.healthlabs.test_ingredient_shared_foods import _line
 from tests.integration_tests.healthlabs.test_nutrition_curator_worker import _provider
 from tests.integration_tests.healthlabs.test_nutrition_curator_worker import curator_settings as _curator_settings
 from tests.integration_tests.healthlabs.test_recipe_metadata_reads import _recipe
@@ -113,7 +115,7 @@ def test_nut_16_11_marks_of_a_person_stay(unique_user_fn_scoped, curator_setting
     assert calls == []  # marked after the list was made: no paid question
 
 
-def test_nut_16_11_a_renamed_food_is_marked_again(unique_user_fn_scoped, curator_settings, monkeypatch):
+def test_nut_16_20_a_renamed_food_is_marked_again(unique_user_fn_scoped, curator_settings, monkeypatch):
     user = unique_user_fn_scoped
     _provider(user)
     food = _food(user, "oat milk")
@@ -161,7 +163,7 @@ def test_nut_16_11_a_change_during_the_question_wins(unique_user_fn_scoped, cura
     assert marks is None if change == "rename" else marks.source == "person"
 
 
-def test_nut_16_11_waits_when_the_daily_limit_is_spent(unique_user_fn_scoped, curator_settings, monkeypatch):
+def test_nut_16_22_waits_when_the_daily_limit_is_spent(unique_user_fn_scoped, curator_settings, monkeypatch):
     user = unique_user_fn_scoped
     _provider(user)
     food = _food(user, "zorblat")
@@ -193,7 +195,7 @@ def test_nut_16_2_a_rule_that_disagrees_makes_it_possible(unique_user_fn_scoped,
     assert marks.diets["pescatarian"] == "doesnt_contain"
 
 
-def test_nut_16_11_a_rename_while_the_marks_are_saved_wins(unique_user_fn_scoped, curator_settings, monkeypatch):
+def test_nut_16_20_a_rename_while_the_marks_are_saved_wins(unique_user_fn_scoped, curator_settings, monkeypatch):
     user = unique_user_fn_scoped
     _provider(user)
     food = _food(user, "zorblat")
@@ -218,3 +220,40 @@ def test_nut_16_11_a_rename_while_the_marks_are_saved_wins(unique_user_fn_scoped
 
     assert not person.is_alive()
     assert _marks(user, food) is None
+
+
+def test_nut_16_18_a_line_that_waited_for_the_marks_is_tried_again(
+    unique_user_fn_scoped, curator_settings, monkeypatch
+):
+    user = unique_user_fn_scoped
+    session = user.repos.session
+    _provider(user)
+    food = _food(user, "zorblat")
+    row = _line(user, f"1 oats, plus {food.name}")
+    other = _line(user, "1 oats, plus gorbleflax")
+    for line in (row, other):
+        session.add(
+            HealthLabsNutritionWork(
+                group_id=user.group_id,
+                kind="ingredient_structure",
+                target_id=str(line.id),
+                input_sha256="0" * 64,
+                state="review_required",
+                result={"reason": "line_unclear", "lineSha256": "1" * 64},
+                next_attempt_at=get_utc_now(),
+            )
+        )
+    session.commit()
+    _answer(monkeypatch, user, Calls())
+
+    assert _run(user, food)
+
+    states = {
+        work.target_id: (work.state, work.result["lineSha256"])
+        for work in session.scalars(
+            sa.select(HealthLabsNutritionWork).where(HealthLabsNutritionWork.kind == "ingredient_structure")
+        )
+        if work.target_id in (str(row.id), str(other.id))
+    }
+    # the answer of the AI stays, so the line is not paid for twice
+    assert states == {str(row.id): ("pending", "1" * 64), str(other.id): ("review_required", "1" * 64)}

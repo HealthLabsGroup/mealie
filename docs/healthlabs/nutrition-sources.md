@@ -133,11 +133,18 @@ uses it reads `couldnt_check` unless another ingredient `contains` the allergen.
 line that is only text counts the same way. None of these ever reads as
 `doesnt_contain`.
 
-A line that names an allergen, meat, or another food with an allergen beside its own
-food ("1 egg, beaten in milk") is not linked by the rules; it stays text for review.
-What a food is used for ("1 lime, for the yoghurt") does not hold a line back. When a
-line is linked anyway, for example by a person, and no ingredient of the recipe
-`contains` what its text names, the recipe reads `couldnt_check` for it.
+A line that names an allergen, meat, or another food that has or may have an allergen
+beside its own food ("1 egg, beaten in milk") is not linked by the rules; it stays text
+for review. So does a line that names a food nobody has checked, or a name that several
+foods share. The note that a person wrote beside the line is read too. What a food is
+used for ("1 lime, for the yoghurt") and what is done with its parts ("seeds removed") do
+not hold a line back. When the curator marks a food, lines for review that name it are
+tried again by the free rules.
+
+A line that is linked anyway, for example by a person, is checked whenever the recipe is
+read: by its text and by the marks of the other foods of the group that it names. Unless
+an ingredient of the recipe `contains` the allergen, the recipe reads `couldnt_check` for
+it, also when another ingredient may have it. Another food without marks is not seen here.
 
 Marks belong to the name of the food. A new name (more than another case or spacing)
 drops them, also marks given by a person, and the curator marks the food again. When

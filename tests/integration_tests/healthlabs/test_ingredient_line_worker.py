@@ -1,11 +1,13 @@
 """Choices and headings in new recipes are settled by themselves (NUT-16.9, NUT-16.14–NUT-16.17)."""
 
 import asyncio
+from threading import Thread
 from unittest.mock import Mock
 from uuid import uuid4
 
 import pytest
 import sqlalchemy as sa
+from sqlalchemy.orm import Session
 
 from mealie.db.models.healthlabs import HealthLabsNutritionProviderUsage, HealthLabsNutritionWork
 from mealie.db.models.recipe import RecipeIngredientModel
@@ -186,6 +188,78 @@ def test_nut_16_17_a_remark_without_a_place_changes_nothing(unique_user_fn_scope
     assert [row.title for row in _rows(user, recipe)] == ["Sauce", None]
 
 
+@pytest.mark.parametrize(("note", "folded"), [("rinsed twice", True), ("beaten in milk", False)])
+def test_nut_16_17_the_note_of_a_remark_is_not_lost(unique_user_fn_scoped, monkeypatch, note, folded):
+    user = unique_user_fn_scoped
+    recipe = _recipe(user, RecipeIngredient(food=_food(user, "rice"), quantity=1), "finely sliced)")
+    _rows(user, recipe)[1].note = note
+    user.repos.session.commit()
+    _answer(monkeypatch, user, "note")
+
+    assert _read(user, _rows(user, recipe)[1]) is folded
+
+    notes = [row.note for row in _rows(user, recipe)]
+    assert notes == (["finely sliced), rinsed twice"] if folded else ["", note])
+
+
+def test_nut_16_18_the_note_of_a_choice_is_read_too(unique_user_fn_scoped, monkeypatch):
+    user = unique_user_fn_scoped
+    recipe = _recipe(user, "2 tbsp olive oil or lard")
+    _rows(user, recipe)[0].note = "plus butter"
+    user.repos.session.commit()
+    _answer(monkeypatch, user, "choice", ["olive oil", "lard"], 2, "tablespoon")
+
+    assert not _read(user, _rows(user, recipe)[0])
+
+
+def test_nut_16_17_an_edited_line_gets_another_turn(unique_user_fn_scoped, monkeypatch):
+    user = unique_user_fn_scoped
+    session = user.repos.session
+    recipe = _recipe(user, "2 tbsp olive oil or ghee")
+    row_id = _rows(user, recipe)[0].id
+
+    async def person_edits():
+        session.execute(sa.update(RecipeIngredientModel).where(RecipeIngredientModel.id == row_id).values(note="new"))
+        session.commit()
+
+    _answer(monkeypatch, user, "choice", ["olive oil", "ghee"], 2, "tablespoon", mutate=person_edits)
+    reader = IngredientLineWorker(session)
+
+    assert not asyncio.run(reader.read(row_id))
+    assert not reader.asked  # the answer was about the old line
+
+
+def test_nut_16_17_an_edit_of_the_neighbour_is_not_overwritten(unique_user_fn_scoped, monkeypatch):
+    user = unique_user_fn_scoped
+    recipe = _recipe(user, RecipeIngredient(food=_food(user, "rice"), quantity=1, note="boiled"), "нарезанной")
+    rice, remark = _rows(user, recipe)
+    rice_id, remark_id, bind = rice.id, remark.id, user.repos.session.get_bind()
+    if bind.dialect.name == "sqlite":
+        pytest.skip("SQLite does not lock rows")
+    _answer(monkeypatch, user, "note")
+    fold = IngredientLineWorker._fold
+
+    def edit():
+        with Session(bind) as other:
+            other.get_one(RecipeIngredientModel, rice_id).note = "steamed"
+            other.commit()
+
+    person = Thread(target=edit)
+
+    def fold_while_a_person_edits(worker, recipe, *args):
+        assert [line.note for line in recipe.recipe_ingredient][0] == "boiled"  # the worker has read the lines
+        person.start()
+        person.join(0.5)
+        return fold(worker, recipe, *args)
+
+    monkeypatch.setattr(IngredientLineWorker, "_fold", fold_while_a_person_edits)
+    asyncio.run(IngredientLineWorker(user.repos.session).read(remark_id))
+    person.join(10)
+
+    assert not person.is_alive()
+    assert _rows(user, recipe)[0].note == "steamed"  # the person came last
+
+
 def test_nut_16_17_a_remark_leaves_the_steps_of_another_recipe_alone(unique_user_fn_scoped, monkeypatch):
     user = unique_user_fn_scoped
     session = user.repos.session
@@ -329,7 +403,7 @@ def test_nut_16_14_a_line_changed_meanwhile_is_left_alone(unique_user_fn_scoped,
     assert (row.original_text, row.food_id) == ("salt", None)
 
 
-def test_nut_16_14_waits_when_the_daily_limit_is_spent(unique_user_fn_scoped, monkeypatch):
+def test_nut_16_22_waits_when_the_daily_limit_is_spent(unique_user_fn_scoped, monkeypatch):
     user = unique_user_fn_scoped
     recipe = _recipe(user, "2 tbsp olive oil or ghee")
     calls = _answer(monkeypatch, user, "choice", ["olive oil", "ghee"], 2, "tablespoon")

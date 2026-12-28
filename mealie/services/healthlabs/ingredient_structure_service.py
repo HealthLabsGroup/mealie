@@ -1,7 +1,7 @@
 import re
 from collections.abc import Callable, Iterable
 from contextlib import nullcontext
-from typing import Any
+from typing import Any, NamedTuple
 from uuid import UUID
 
 import sqlalchemy as sa
@@ -17,13 +17,19 @@ from mealie.db.models.recipe import (
     RecipeModel,
 )
 from mealie.lang.providers import Translator
-from mealie.schema.healthlabs.dietary import HealthLabsDietary, HealthLabsDietaryStatus
 from mealie.schema.recipe import CreateIngredientFood, CreateIngredientUnit, IngredientFood, IngredientUnit
 from mealie.schema.recipe.recipe_ingredient import RecipeIngredient
 from mealie.schema.response.pagination import PaginationQuery
 from mealie.services.healthlabs.food_dietary_rules import marks_of, named_beside
-from mealie.services.healthlabs.food_dietary_service import FoodDietaryService
-from mealie.services.healthlabs.food_names import food_names, known_foods, number_variants
+from mealie.services.healthlabs.food_dietary_service import FoodDietaryService, possible_marks
+from mealie.services.healthlabs.food_names import (
+    USED_FOR,
+    food_names,
+    foods_in,
+    known_foods,
+    number_variants,
+    remark_of,
+)
 from mealie.services.parser_services.ingredient_parser import BruteForceParser, NLPParser
 
 logger = get_logger(__name__)
@@ -45,13 +51,9 @@ SECOND_FOOD = re.compile(r"\b(?:or|with|или|либо|або|чи)\b", re.IGNO
 # The provider may drop the second food without a word, so what the line itself says decides.
 ANOTHER_FOOD = re.compile(r"\b(?:and|plus|и|та|й|плюс)\b|[&+]|[^\W\d]\s*/\s*[^\W\d]", re.IGNORECASE)
 
-# "for the yoghurt" says what the food is used for; the yoghurt has its own line. "plus butter for greasing" does not.
-USED_FOR = re.compile(r"\b(?:for|для)\b(?:(?!\bplus\b|\bплюс\b)[^,;()+])*", re.IGNORECASE)
-# Where a remark after the food starts: "1 cup oats, plus pesto"
-REMARK = re.compile(r"[,;(+&/]|\b(?:plus|in|and|or|with|плюс|и|та|й|или|либо|або|чи|с|з)\b", re.IGNORECASE)
-MAX_FOOD_WORDS = 4
-_WORD = re.compile(r"[^\W\d_]+(?:['’-][^\W\d_]+)*")
-CONTAINS, DEPENDS = HealthLabsDietaryStatus.CONTAINS, HealthLabsDietaryStatus.DEPENDS_ON_PRODUCT
+
+class _NamedFood(NamedTuple):
+    food: IngredientFood | None  # None: several foods have the name
 
 
 class _ExactDataMatcher:
@@ -179,55 +181,69 @@ class IngredientStructureService:
         return self._apply_nlp(ingredient, source)
 
     def hides_an_allergen(
-        self, source: str, note: str, food: IngredientFood | CreateIngredientFood | IngredientFoodModel
+        self,
+        source: str,
+        notes: Iterable[str],
+        food: IngredientFood | CreateIngredientFood | IngredientFoodModel,
+        *,
+        parts: Iterable[str] = (),
     ) -> bool:
-        """Whether the line names something else with an allergen or meat that this food does not have.
+        """Whether the line names something else that has or may have an allergen or meat that this food does not have.
 
         "1 egg, beaten in milk" linked to egg alone would look free of milk, so the line stays text.
+        `notes` are the remarks of the line, `parts` the names of the foods that make up a joint food.
         """
-        others = self._other_foods(USED_FOR.sub(" ", note), food)
-        food_id = getattr(food, "id", None)
-        checked = FoodDietaryService(self.session).get_many([*others, *([food_id] if food_id else [])])
-        if others - checked.keys():
+        notes = list(notes)
+        food_id: UUID | None = getattr(food, "id", None)
+        own_ids = {part.id for part in map(self.matcher.find_food_match, parts) if part}
+        if food_id is not None:
+            own_ids.add(food_id)
+        own_names = [name for name in (food.name, food.plural_name) if name]
+        others = [
+            hit
+            for note in notes
+            for hit in foods_in(note, own_names, self._named_food)
+            if hit.food is None or hit.food.id not in own_ids
+        ]
+        if any(hit.food is None for hit in others):
+            return True  # several foods have this name
+
+        other_ids = {hit.food.id for hit in others if hit.food is not None}
+        checked = FoodDietaryService(self.session).get_many(other_ids | own_ids)
+        if other_ids - checked.keys():
             return True  # nobody knows yet what the other food has
 
         names = food_names(food)
-        named: set[str] = set(named_beside(USED_FOR.sub(" ", source), names))
-        for other in others:
-            named |= self._marks(checked[other], CONTAINS) - marks_of(*names)
+        named: set[str] = {mark for text in (source, *notes) for mark in named_beside(USED_FOR.sub(" ", text), names)}
+        for other in other_ids:
+            named |= possible_marks(checked[other]) - marks_of(*names)
         # What the food has or may have by its own marks is not hidden: the recipe says so.
-        return bool(named - (self._marks(checked[food_id], CONTAINS, DEPENDS) if food_id in checked else set()))
+        own = checked.get(food_id) if food_id is not None else None
+        return bool(named - (possible_marks(own) if own is not None else set()))
 
     def names_an_allergen(self, text: str) -> bool:
         """Whether a heading or a remark without a food names one with an allergen, or one that nobody has checked."""
-        return self.hides_an_allergen(text, text, CreateIngredientFood(name=""))
+        return self.hides_an_allergen(text, [text], CreateIngredientFood(name=""))
+
+    def _named_food(self, name: str) -> _NamedFood | None:
+        taken, food = self.matcher.lookup_food(name)
+        return _NamedFood(food) if taken else None
 
     @staticmethod
-    def _marks(dietary: HealthLabsDietary, *statuses: HealthLabsDietaryStatus) -> set[str]:
-        return {
-            key for marks in (dietary.allergens, dietary.diets) for key, status in marks.items() if status in statuses
-        }
-
-    def _other_foods(self, note: str, food: IngredientFood | CreateIngredientFood | IngredientFoodModel) -> set[UUID]:
-        """Foods of the group that the note names; a word of the food's own name is not another food."""
-        own_words = {word for name in food_names(food) for word in _WORD.findall(name.lower())}
-        words = _WORD.findall(note.lower())
-        phrases = [
-            words[start : start + size]
-            for size in range(1, MAX_FOOD_WORDS + 1)
-            for start in range(len(words) - size + 1)
-        ]
-        found = [
-            self.matcher.lookup_food(" ".join(phrase))[1] for phrase in phrases if not own_words.issuperset(phrase)
-        ]
-        return {other.id for other in found if other is not None} - {getattr(food, "id", None)}
+    def _own_note(ingredient: RecipeIngredient | RecipeIngredientModel, source: str) -> str:
+        """The note that a person wrote beside the line; linking keeps it."""
+        note = (ingredient.note or "").strip()
+        return note if note != source else ""
 
     def _apply_nlp(self, ingredient: RecipeIngredient, source: str) -> bool:
         """Link a line to a shared food, adding the food when the group has none. The unit is optional.
 
         A doubtful line stays text. Nothing is committed here.
         """
+        own_note = self._own_note(ingredient, source)
         if whole_line := self.matcher.find_food_match(source):
+            if own_note and self.hides_an_allergen(own_note, [own_note], whole_line):
+                return False
             self._apply(ingredient, source, quantity=None, unit=None, food=whole_line, note="")
             return True
 
@@ -256,7 +272,8 @@ class IngredientStructureService:
         if min(scores) < MIN_CONFIDENCE:
             return False
 
-        if self.hides_an_allergen(source, note, self.matcher.lookup_food(parsed.food.name)[1] or parsed.food):
+        known = self.matcher.lookup_food(parsed.food.name)[1]
+        if self.hides_an_allergen(source, [note, own_note], known or parsed.food):
             return False
         food = self._shared_food(parsed.food.name, has_quantity=quantity is not None, confidence=min(scores))
         if food is None:
@@ -322,7 +339,7 @@ class IngredientStructureService:
         unit = self.matcher.units.get(IngredientUnitModel.normalize(parsed_unit.name))
         if not isinstance(food, IngredientFood) or not isinstance(unit, IngredientUnit):
             return False
-        if self.hides_an_allergen(source, parsed.note or "", food):
+        if self.hides_an_allergen(source, [parsed.note or "", self._own_note(ingredient, source)], food):
             return False
 
         self._apply(
@@ -374,8 +391,8 @@ class IngredientStructureService:
         if quantity <= 0 or source != expected_input or ingredient.id is None:
             return False
         food = self.session.get(IngredientFoodModel, food_id)
-        note = " ".join(REMARK.split(source, maxsplit=1)[1:])
-        if food is None or self.hides_an_allergen(source, note, food):
+        notes = [remark_of(source), self._own_note(ingredient, source)]
+        if food is None or self.hides_an_allergen(source, notes, food):
             return False
 
         expected = (

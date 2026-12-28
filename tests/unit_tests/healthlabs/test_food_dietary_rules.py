@@ -184,6 +184,8 @@ def test_nut_16_2_labels_and_meat_names(name: str, expected: set[D]) -> None:
         ("milk alternative", set()),
         ("grated gruyere (or vegetarian hard cheese alternative)", {A.MILK}),
         ("egg substitute", {A.EGGS}),
+        ("double cream alternative", {A.MILK}),  # often buttermilk with vegetable oil
+        ("alternative to cream", {A.MILK}),
         ("hazelnut whipped cream", {A.TREE_NUTS, A.MILK}),
         ("молоко кокосовое, коровье", {A.MILK}),
         ("молоко миндальное, обычное", {A.TREE_NUTS, A.MILK}),

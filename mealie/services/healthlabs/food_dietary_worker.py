@@ -115,11 +115,15 @@ class FoodDietaryWorker:
 
         self.session.expire_all()
         # The network call took time: a person may have marked, renamed or removed the food meanwhile.
-        # The lock keeps the name until the marks are saved; a rename after that drops them.
-        current = self.session.scalar(
-            sa.select(IngredientFoodModel).where(IngredientFoodModel.id == food_id).with_for_update()
-        )
-        if current is None or current.name != name or FoodDietaryService(self.session).get_many([food_id]):
+        # Writing the same name locks the food, on SQLite too, until the marks are saved. A rename after
+        # that drops them.
+        table = IngredientFoodModel.__table__
+        same_name = self.session.execute(
+            sa.update(table)
+            .where(table.c.id == food_id, table.c.name == name)
+            .values(name=name, update_at=table.c.update_at)
+        ).rowcount
+        if not same_name or FoodDietaryService(self.session).get_many([food_id]):
             self.session.rollback()
             return False
         FoodDietaryService(self.session).upsert_many(group_id, [self._checked(food_id, name, answer, provider.model)])

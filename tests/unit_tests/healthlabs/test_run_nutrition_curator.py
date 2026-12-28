@@ -7,6 +7,8 @@ from contextlib import contextmanager
 from types import SimpleNamespace
 from uuid import uuid4
 
+import pytest
+
 from mealie.services.healthlabs import nutrition_curator_runner as runner
 from mealie.services.healthlabs.nutrition_curator_worker import NutritionCuratorReport
 from mealie.services.healthlabs.recipe_metadata_worker import RecipeMetadataReport
@@ -504,7 +506,8 @@ def test_nut_16_11_a_food_renamed_often_is_marked_every_time(monkeypatch) -> Non
     assert len(asked) == runner.MAX_ATTEMPTS + 2
 
 
-def test_nut_16_9_the_curator_reads_each_unclear_line_once(monkeypatch) -> None:
+@pytest.mark.parametrize("asked_ai", [True, False])
+def test_nut_16_9_the_curator_reads_each_unclear_line_once(monkeypatch, asked_ai: bool) -> None:
     stop = StopEvent()
     lines = [1, 2]
     asked = []
@@ -516,6 +519,7 @@ def test_nut_16_9_the_curator_reads_each_unclear_line_once(monkeypatch) -> None:
     class LineWorker:
         def __init__(self, session, *, should_stop, http_client=None):
             del session, should_stop, http_client
+            self.asked = False
 
         def line_ids(self, *, skip):
             left = [item for item in lines if item not in skip]
@@ -525,7 +529,8 @@ def test_nut_16_9_the_curator_reads_each_unclear_line_once(monkeypatch) -> None:
 
         async def read(self, line_id):
             asked.append(line_id)
-            return False  # the answer could not be used
+            self.asked = asked_ai
+            return False  # the answer could not be used, or the provider was gone
 
     async def no_pause(_seconds):
         await asyncio.sleep(0)
@@ -538,4 +543,5 @@ def test_nut_16_9_the_curator_reads_each_unclear_line_once(monkeypatch) -> None:
 
     asyncio.run(runner._line_loop(object()))
 
-    assert asked == lines
+    # a line that the AI has not seen gets another turn
+    assert asked == (lines if asked_ai else lines * runner.MAX_ATTEMPTS)

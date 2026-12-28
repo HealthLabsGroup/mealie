@@ -1,6 +1,7 @@
 """Choices and headings in new recipes are settled by themselves (NUT-16.9, NUT-16.14–NUT-16.17)."""
 
 import asyncio
+from unittest.mock import Mock
 from uuid import uuid4
 
 import pytest
@@ -8,11 +9,14 @@ import sqlalchemy as sa
 
 from mealie.db.models.healthlabs import HealthLabsNutritionProviderUsage, HealthLabsNutritionWork
 from mealie.db.models.recipe import RecipeIngredientModel
+from mealie.db.models.recipe.instruction import RecipeIngredientRefLink, RecipeInstruction
 from mealie.schema.recipe import Recipe, RecipeIngredient, SaveIngredientFood, SaveIngredientUnit
+from mealie.services.healthlabs.food_dietary_service import FoodDietaryService
 from mealie.services.healthlabs.ingredient_line_worker import IngredientLineWorker
 from mealie.services.healthlabs.nutrition_worker import NutritionReconciliationWorker
 from mealie.services.healthlabs.revision_service import RecipeRevisionService
 from mealie.services.openai.openai import OpenAIRequestRejected
+from tests.integration_tests.healthlabs.test_food_dietary import _checked
 from tests.integration_tests.healthlabs.test_food_dietary_worker import Calls
 from tests.integration_tests.healthlabs.test_nutrition_curator_worker import _provider
 from tests.integration_tests.healthlabs.test_nutrition_curator_worker import curator_settings as _curator_settings
@@ -132,6 +136,81 @@ def test_nut_16_14_an_amount_that_is_not_in_the_text_is_left_out(unique_user_fn_
     assert (row.food.name, row.quantity, row.unit_id) == ("olive oil or ghee", None, None)
 
 
+@pytest.mark.parametrize(
+    ("text", "quantity", "unit"),
+    [("olive oil or ghee", 1, None), ("2 tbsp olive oil or ghee", 2, "gram")],
+)
+def test_nut_16_14_an_amount_the_text_does_not_name_is_left_out(
+    unique_user_fn_scoped, monkeypatch, text, quantity, unit
+):
+    user = unique_user_fn_scoped
+    user.repos.ingredient_units.create(SaveIngredientUnit(group_id=user.group_id, name="gram", abbreviation="g"))
+    recipe = _recipe(user, text)
+    _answer(monkeypatch, user, "choice", ["olive oil", "ghee"], quantity, unit)
+
+    assert _read(user, _rows(user, recipe)[0])
+    (row,) = _rows(user, recipe)
+    assert (row.food.name, row.quantity, row.unit_id) == ("olive oil or ghee", None, None)
+
+
+def test_nut_16_14_three_foods_in_any_order_are_the_same_food(unique_user_fn_scoped, monkeypatch):
+    user = unique_user_fn_scoped
+    food = _food(user, "rice or potato or carrot")
+    recipe = _recipe(user, "potato, rice or carrot")
+    _answer(monkeypatch, user, "choice", ["potato", "rice", "carrot"])
+
+    assert _read(user, _rows(user, recipe)[0])
+    assert _rows(user, recipe)[0].food_id == food.id
+
+
+def test_nut_16_14_the_line_and_its_revision_are_saved_together(unique_user_fn_scoped, monkeypatch):
+    user = unique_user_fn_scoped
+    recipe = _recipe(user, "2 tbsp olive oil or ghee")
+    _answer(monkeypatch, user, "choice", ["olive oil", "ghee"], 2, "tablespoon")
+    monkeypatch.setattr(RecipeRevisionService, "record", Mock(side_effect=RuntimeError("no revision")))
+
+    with pytest.raises(RuntimeError):
+        _read(user, _rows(user, recipe)[0])
+    user.repos.session.rollback()
+
+    assert _rows(user, recipe)[0].food_id is None
+    assert len(_open(user, recipe)) == 1  # it is read again
+
+
+def test_nut_16_17_a_remark_without_a_place_changes_nothing(unique_user_fn_scoped, monkeypatch):
+    user = unique_user_fn_scoped
+    recipe = _recipe(user, RecipeIngredient(title="Sauce", original_text="finely sliced)", note=""), "mystery stuff")
+    _answer(monkeypatch, user, "note")
+
+    assert not _read(user, _rows(user, recipe)[0])
+    assert [row.title for row in _rows(user, recipe)] == ["Sauce", None]
+
+
+def test_nut_16_17_a_remark_leaves_the_steps_of_another_recipe_alone(unique_user_fn_scoped, monkeypatch):
+    user = unique_user_fn_scoped
+    session = user.repos.session
+    recipe = _recipe(user, RecipeIngredient(food=_food(user, "rice"), quantity=1), "нарезанной")
+    other = _recipe(user, "salt")
+    reference_id = _rows(user, recipe)[1].reference_id
+    assert reference_id is not None
+    for owner in (recipe, other):
+        step = RecipeInstruction(session=session, text="Mix", recipe_id=owner.id)
+        session.add(step)
+        session.flush()
+        session.add(RecipeIngredientRefLink(session=session, instruction_id=step.id, reference_id=reference_id))
+    session.commit()
+    _answer(monkeypatch, user, "note")
+
+    assert _read(user, _rows(user, recipe)[1])
+
+    left = session.scalars(
+        sa.select(RecipeInstruction.recipe_id)
+        .join(RecipeIngredientRefLink, RecipeIngredientRefLink.instruction_id == RecipeInstruction.id)
+        .where(RecipeIngredientRefLink.reference_id == reference_id)
+    ).all()
+    assert left == [other.id]
+
+
 def test_nut_16_14_a_line_in_russian_gets_english_foods(unique_user_fn_scoped, monkeypatch):
     user = unique_user_fn_scoped
     recipe = _recipe(user, "Миндальное или конопляное молоко - 2 tbsp")
@@ -189,6 +268,11 @@ def test_nut_16_17_a_remark_joins_the_ingredient_above(unique_user_fn_scoped, mo
         ("chicken or tofu to taste", ("all", ["tofu"])),  # meat left out
         ("a little ground peanut or so", ("heading", [])),  # a food, not a heading
         ("ground almonds)", ("note", [])),  # a food, not a remark
+        ("peanut butter or tahini:", ("heading", [])),  # a colon does not make a heading of foods
+        ("rice or zorblat:", ("heading", [])),  # only the marks of zorblat tell of its milk
+        ("milk or cream", ("choice", ["milk"])),  # a choice has two foods, also when both have the same allergen
+        ("rice or zorblat", ("all", ["rice"])),
+        ("4 servings", ("all", ["servings"])),
         ("something mysterious", ("unclear", [])),
     ],
 )
@@ -196,6 +280,8 @@ def test_nut_16_16_an_answer_the_text_does_not_support_changes_nothing(
     unique_user_fn_scoped, monkeypatch, text, answer
 ):
     user = unique_user_fn_scoped
+    zorblat = _checked(str(_food(user, "zorblat").id), milk="contains")
+    FoodDietaryService(user.repos.session).upsert_many(user.group_id, [zorblat])
     recipe = _recipe(user, RecipeIngredient(food=_food(user, "rice"), quantity=1), text)
     _answer(monkeypatch, user, *answer)
     row = _rows(user, recipe)[1]

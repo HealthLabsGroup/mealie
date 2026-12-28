@@ -237,7 +237,7 @@ def test_food_facts_prefers_exact_curator_portion_mapping(unique_user_fn_scoped:
     work = HealthLabsNutritionWork(
         group_id=user.group_id,
         kind="portion_resolution",
-        target_id="1",
+        target_id=str(uuid4()),
         input_sha256="a" * 64,
         state="completed",
         next_attempt_at=datetime.now(UTC),

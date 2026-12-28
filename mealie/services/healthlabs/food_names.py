@@ -13,10 +13,10 @@ from mealie.repos.seed.resources import foods
 USED_FOR = re.compile(r"\b(?:for|для)\b(?:(?!\bplus\b|\bплюс\b)[^,;()+])*", re.IGNORECASE)
 # Where a remark after the food starts: "1 cup oats, plus pesto"
 _REMARK = re.compile(r"[,;(+&/]|\b(?:plus|in|and|or|with|плюс|и|та|й|или|либо|або|чи|с|з)\b", re.IGNORECASE)
-# Words that are no other food here: "seeds removed", "green parts sliced", "without vinegar". "plus seeds" is one.
+# No other food by themselves: a form ("cut into chips", "seeds removed"), a colour, a tool, "without vinegar".
+# A longer name that has such a word still counts: "sesame seeds", "peanut oil from the jar".
 _NO_FOOD = re.compile(
-    r"\bseeds?(?: and \w+)? (?:removed|only|scraped|scooped|discarded|reserved|extracted|crushed|ground|in\b)"
-    r"|\bseeds of\b|\b(?:remove|discard|scrape out|scoop out)(?: the| any)? seeds\b"
+    r"\b(?:flakes?|pulp|seeds?|chips?|juice|slices?|powder)\b|\boils? from the (?:jar|tin|can|pot|pack(?:et)?)\b"
     r"|\bwhites? and greens?\b|\bgreens? and whites?\b|\bgreen\b|\bvegetable peeler\b|\bsalad onions?\b"
     r"|\bwithout \w+",
     re.IGNORECASE,

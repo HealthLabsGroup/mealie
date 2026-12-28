@@ -249,7 +249,17 @@ def test_nut_16_2_diets_of_names_from_real_recipes(name: str, expected: set[D]) 
         ("white and green parts separated", []),
         ("cut into strips with a vegetable peeler", []),
         ("for the pesto", []),
-        ("plus seeds", ["seeds"]),
+        ("cut into chips", []),
+        ("seeds and pulp discarded", []),
+        ("seeds only", []),
+        ("shredded into flakes", []),
+        ("plus 2 tbsp oil from the jar", []),
+        ("plus oils from the tin", []),
+        ("plus oil", ["oil"]),
+        ("plus sesame seeds", ["sesame seeds"]),
+        ("plus fish flakes", ["fish flakes"]),
+        ("plus peanut oil from the jar", ["peanut oil"]),
+        ("plus milk powder", ["milk"]),
         ("plus pesto for greasing", ["pesto"]),
         ("seeds removed, plus green pesto", ["pesto"]),
         ("with pesto sauce", ["pesto sauce"]),
@@ -272,8 +282,16 @@ def test_nut_16_18_other_foods_of_a_remark(remark: str, foods: list[str]) -> Non
         "almond milk",
         "milk",
     }
+    known |= {"flakes", "pulp", "chips", "juice", "powder", "oil", "sesame seeds", "fish flakes", "peanut oil"}
     known |= {"milk chocolate", "butter", "butter beans"}
     assert foods_in(remark, ["red chilli"], lambda name: name if name in known else None) == foods
+
+
+@pytest.mark.parametrize("word", ["flakes", "pulp", "seeds", "chips", "juice", "slices", "powder", "oil from the jar"])
+def test_nut_16_18_a_bare_form_has_no_allergen_but_its_food_does(word: str) -> None:
+    assert foods_in(word, [], lambda name: name) == []
+    assert not named_allergens(word) and not broken_diets(word)
+    assert named_allergens(f"sesame {word}") == {A.SESAME}
 
 
 _BLOCKS = [

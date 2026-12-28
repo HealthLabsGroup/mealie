@@ -42,8 +42,8 @@ def _combine[K: StrEnum](
         key: min((food.get(key, unchecked) for food in foods), key=RECIPE_PRECEDENCE.index, default=unchecked)
         for key in keys
     }
-    contains = HealthLabsDietaryStatus.CONTAINS
-    return {key: unchecked if key in named and status != contains else status for key, status in combined.items()}
+    free = HealthLabsDietaryStatus.DOESNT_CONTAIN
+    return {key: unchecked if status == free and key in named else status for key, status in combined.items()}
 
 
 def possible_marks(dietary: HealthLabsDietary) -> frozenset[HealthLabsAllergen | HealthLabsDiet]:
@@ -54,7 +54,10 @@ def possible_marks(dietary: HealthLabsDietary) -> frozenset[HealthLabsAllergen |
 
 
 class MarkedFoods:
-    """What the checked foods of a group have or may have, by every name of theirs."""
+    """What the checked foods of a group contain, by every name of theirs.
+
+    What they only may contain is left out: it would make many old recipes unknown. New lines are held for it.
+    """
 
     _cache: ClassVar[dict[UUID, tuple[object, MarkedFoods]]] = {}
 
@@ -98,7 +101,9 @@ class MarkedFoods:
             .where(food.group_id == group_id)
         ).all()
         by_id = {
-            row.id: frozenset(key for key in keys if {**row.allergens, **row.diets}.get(key.value) in POSSIBLE)
+            row.id: frozenset(
+                key for key in keys if {**row.allergens, **row.diets}.get(key.value) == HealthLabsDietaryStatus.CONTAINS
+            )
             for row in rows
         }
         names = [(row.id, name) for row in rows for name in (row.name, row.plural_name) if name]
@@ -186,8 +191,8 @@ class FoodDietaryService:
     def combine(foods: Sequence[HealthLabsDietary | None], named: Collection[StrEnum] = ()) -> HealthLabsDietary:
         """Marks of a recipe; None stands for an ingredient without a checked food.
 
-        `named` are allergens and diets that the text of a line speaks of beside its food. That is like an
-        unchecked ingredient: unless a food has them, the recipe is unknown, also when another food may have them.
+        `named` are allergens and diets that the text of a line speaks of beside its food: when no food
+        has or may have them, the recipe is not free of them but unknown.
         """
         return HealthLabsDietary(
             allergens=_combine(HealthLabsAllergen, [food.allergens if food else {} for food in foods], named),

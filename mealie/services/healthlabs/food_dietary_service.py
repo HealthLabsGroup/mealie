@@ -1,4 +1,4 @@
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Collection, Iterable, Mapping, Sequence
 from enum import StrEnum
 from uuid import UUID
 
@@ -31,13 +31,15 @@ def _complete[K: StrEnum](keys: type[K], values: Mapping[str, str]) -> dict[K, H
 
 
 def _combine[K: StrEnum](
-    keys: type[K], foods: Sequence[Mapping[K, HealthLabsDietaryStatus]]
+    keys: type[K], foods: Sequence[Mapping[K, HealthLabsDietaryStatus]], named: Collection[StrEnum]
 ) -> dict[K, HealthLabsDietaryStatus]:
     unchecked = HealthLabsDietaryStatus.COULDNT_CHECK
-    return {
+    combined = {
         key: min((food.get(key, unchecked) for food in foods), key=RECIPE_PRECEDENCE.index, default=unchecked)
         for key in keys
     }
+    free = HealthLabsDietaryStatus.DOESNT_CONTAIN
+    return {key: unchecked if status == free and key in named else status for key, status in combined.items()}
 
 
 class FoodDietaryService:
@@ -98,9 +100,13 @@ class FoodDietaryService:
         return len(by_food)
 
     @staticmethod
-    def combine(foods: Sequence[HealthLabsDietary | None]) -> HealthLabsDietary:
-        """Marks of a recipe; None stands for an ingredient without a checked food."""
+    def combine(foods: Sequence[HealthLabsDietary | None], named: Collection[StrEnum] = ()) -> HealthLabsDietary:
+        """Marks of a recipe; None stands for an ingredient without a checked food.
+
+        `named` are allergens and diets that the text of a line speaks of beside its food: when no food
+        has them, the recipe is not free of them but unknown.
+        """
         return HealthLabsDietary(
-            allergens=_combine(HealthLabsAllergen, [food.allergens if food else {} for food in foods]),
-            diets=_combine(HealthLabsDiet, [food.diets if food else {} for food in foods]),
+            allergens=_combine(HealthLabsAllergen, [food.allergens if food else {} for food in foods], named),
+            diets=_combine(HealthLabsDiet, [food.diets if food else {} for food in foods], named),
         )
